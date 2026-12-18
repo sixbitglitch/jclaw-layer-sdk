@@ -294,6 +294,7 @@ acceptable only if every row stays byte-identical.
 | Block / payload bytes and digest | `app/slay3rd/src/block.rs` (digest identity is consensus-critical even when state is equal — AGENTS.md rule 12) |
 | Transaction format and sign bytes | `packages/cosmos`, `packages/std` |
 | State transition: results, events, **gas used** | `packages/app` + the wasm VM's metering |
+| `state_root` in every block payload | `packages/app/src/app.rs` `merkle_root` / `leaf_hash` |
 | `app_hash` | `packages/storage/src/fast_hash.rs` |
 | State-sync snapshot stream | `layer.sync.v1` proto |
 | gRPC / REST query surface | `packages/proto`, `grpc.rs` |
@@ -304,7 +305,10 @@ resync into a new layout.
 
 ### Why the storage engine is the easy one
 
-`app_hash` is a running SHA-256 over the ordered stream of set/remove
+Two hashes cover state, and neither depends on the database engine.
+The block payload carries `state_root`: a binary Merkle tree over all
+non-`_` keys in sorted order (`app.rs` `merkle_root`; block H carries the
+root after H-1). Separately, `app_hash` is a running SHA-256 over the ordered stream of set/remove
 operations (`FastHasher`), not a hash over the database's structure. The
 engine underneath therefore has no influence on the state root, provided
 it returns the same values and iterates keys in the same byte order.
@@ -346,7 +350,163 @@ never two at once.
 The replay harness in step 2 is the first thing to build: every swap in
 the table depends on it, and it is also the Phase 0 benchmark driver.
 
-## 11. Known blocker for working on this from a fresh checkout
+## 11. Clean-slate node — only the network contract is kept
+
+Premise: throw away every internal design choice. Keep only what §10 lists
+as the external contract. Use every available trick. Operational rules for
+live seats (ceremony secrets, change windows) still stand; this section is
+about what the software is, not how it is rolled out.
+
+### 11.1 The finding that reorders everything: the state root
+
+Every block, the node recomputes the full Merkle tree
+(`app.rs:1428-1433`, `merkle_root` at `app.rs:1692`): it copies all N leaf
+hashes and rehashes all N-1 internal nodes. It also keeps every key plus
+its leaf hash in an in-memory `BTreeMap` (`rebuild_root_index`).
+
+Sums, for N live keys:
+
+- Each internal node hashes 1 + 32 + 32 = 65 bytes = 2 SHA-256
+  compression blocks. Per block: 2 x (N-1) compressions.
+- Software SHA-256 on an A53: ~1,600 cycles per compression *(estimate:
+  ~25 cycles/byte x 64 bytes)*.
+- N = 100,000 keys: 200,000 x 1,600 = 320M cycles = **~0.32 s per block**
+  on one core at 1 GHz *(estimate)*. Block time is ~0.5 s.
+- N = 1,000,000 keys: ~3.2 s per block *(estimate)* — cannot keep up.
+- Memory for the index: key bytes + 32-byte hash + tree overhead, ~150
+  bytes per key *(estimate)* = ~150 MB at 1M keys.
+
+I do not know g1's current key count; the formula above gives the cost
+once it is measured (`storage_census.rs` should have it). On this board
+this cost outranks the MAYO cost in §3 as soon as state passes roughly
+50,000 keys *(estimate: 0.16 s/block vs 0.13-0.19 s/block)*.
+
+The tree's shape is part of the network contract (the light-client
+contract verifies the same paths), so the root must stay bit-identical.
+Inside that constraint:
+
+1. **Keep the tree, not just the leaves.** Store every level. A value
+   change on an existing key rehashes one path: ~log2(N) nodes (17 at
+   100k keys) instead of N-1.
+2. **Inserts and deletes shift every leaf to their right** — that is how
+   a positional tree over sorted leaves behaves, and it cannot be designed
+   away without changing the root. Rehash only from the leftmost changed
+   position to the end. Average case roughly halves the work; worst case
+   is unchanged.
+3. **Hash four nodes at once.** A tree level is thousands of independent
+   65-byte hashes. A 4-lane NEON SHA-256 gives ~2-3x per core
+   *(estimate)*, and levels split cleanly across the 4 cores: ~8-10x
+   combined *(estimate)* on whatever rehash remains.
+4. **Tree lives in mmap'd flat files, not the heap.** Leaf array = 32 x N
+   bytes, internal levels another ~32 x N: 64 MB on disk at 1M keys, paged
+   in by the kernel on demand instead of pinned in process memory.
+
+The real fix — a tree whose inserts are O(log N) — changes the root and is
+therefore a network upgrade, not an internal swap. It is the one change in
+this document worth proposing to the network for the sake of small nodes.
+
+### 11.2 Three node shapes
+
+**T0 — tip verifier (the "simple client").** Holds no history and no
+state.
+
+- Fetch the latest payload + certificate from any edge. Check
+  sha256(payload) is what the certificate signs; check the certificate
+  (BLS threshold + MAYO quorum) against the pinned keys. One certificate
+  check gives a trusted `state_root`, however long the node was offline.
+- Read state by asking any edge for (key, value, Merkle path) and
+  checking it against that root — the proof endpoint already exists
+  (`grpc.rs:585`, `app.rs:1179`). Verified reads from untrusted servers.
+- No VM, no database, no p2p, no async runtime. One thread, one socket.
+  Target: under 5 MB resident, under 2 MB static binary *(estimates)*.
+
+**T1 — full-state follower with no VM.** The trick: block H carries the
+state root after H-1. So a node that is handed the raw write-set of block
+H-1 (final op per key) can apply it to its own tree and compare its root
+to the one inside the finalized, certified payload H. A wrong or
+incomplete write-set cannot match. The node holds full, verified state and
+never executes a contract.
+
+- Cost per block: hashing the changed leaves and paths (11.1) plus one
+  certificate check. No wasm, no gas, no signature checks on
+  transactions.
+- Needs one new edge feed: raw key/value diffs per height. Today's
+  `ChangesSince` stream carries decoded module/bucket/JSON forms, not raw
+  keys, so it cannot be hashed into the root as is. Edges are ours; this
+  is not a network change.
+- Verification trails the tip by one block by construction.
+- This is the node to run in volume: full state, a few tens of MB.
+
+**T2 — voting seat.** A seat must check a proposal before finality
+exists, so it has to execute; no trick removes that honestly. A seat that
+votes on unexecuted proposals would be wire-compatible and would quietly
+weaken the network's safety — excluded.
+
+- Keeps `commonware-consensus` and `commonware-p2p`: they are the wire
+  contract and reimplementing them buys nothing.
+- Everything else from 11.1 and 11.3 applies.
+- Contract native code: compiling on a 1 GHz A53 is the slow part.
+  Fetch precompiled module artifacts for this exact CPU target from the
+  release (signed), load via mmap, and recompile locally in idle time to
+  confirm them. Gas accounting is unchanged because the same engine and
+  metering produce the code.
+- Remember transaction signature checks made at mempool admission and do
+  not repeat them at execution when the bytes are identical.
+
+### 11.3 Trick list
+
+Crypto
+- Fixed group key: precompute its pairing lines once; every certificate
+  check reuses them.
+- Verify certificates only. T0 and T1 never see individual votes, so the
+  per-vote checks in §3 disappear for them entirely.
+- MAYO: expanded keys cached (§3); the carried signatures in one
+  certificate checked on separate cores. All carried signatures must
+  still be checked — the acceptance rule requires every one to be valid.
+- 4-lane NEON SHA-256 for tree levels and leaf hashing.
+
+Memory
+- No general-purpose allocator churn in T0/T1: fixed buffers sized at
+  start.
+- State as two mmap'd sorted files (keys/values, hashes) plus a small
+  append-only delta log, merged in the background. No LSM tree, no
+  memtables, no block cache — the kernel page cache is the cache.
+- No multi-threaded async runtime outside T2: one event loop plus a
+  fixed pool of hash workers.
+
+Build
+- `target-cpu=cortex-a53`, fat LTO, one codegen unit, static musl.
+- Profile-guided optimisation driven by the replay harness (§10), then
+  post-link layout optimisation.
+- `panic = abort` for T0/T1 (nothing to unwind into); T2 keeps unwind.
+
+Board and OS
+- `gpu_mem=16`, Bluetooth/HDMI/audio off: returns ~50 MB of the 512 MB
+  *(estimate; default GPU split is 64 MB)*.
+- zram swap as a pressure valve, not a working set.
+- CPU governor fixed at performance; modest overclock only with a
+  heatsink and only after a thermal soak.
+- USB-OTG Ethernet for T2 — removes 2.4 GHz Wi-Fi latency from the vote
+  path. T0/T1 are fine on Wi-Fi.
+- Read-only root, append-only state writes, F2FS or raw partition for
+  the state files to spare the SD card; hardware watchdog on.
+- Minimal image (no desktop, no package manager at runtime): boots
+  straight into the node.
+
+### 11.4 What this does to the earlier sections
+
+- §4's tier A becomes T0 and gets verified state reads for free.
+- §4's tier B splits: T1 (no VM, the volume node) and the executing
+  follower, which is now only a stepping stone to T2.
+- §6 Phase 2 gains item 0, ahead of the MAYO cache: the stored,
+  incrementally updated, parallel-hashed state tree (11.1). It helps
+  every existing seat too, not only the Pi.
+- §8's edge gains two feeds: raw diffs per height (for T1) and Merkle
+  proofs (for T0, already present on gRPC).
+- Build order: replay harness -> state tree (11.1) -> T0 -> raw diff feed
+  -> T1 -> T2 on the board.
+
+## 12. Known blocker for working on this from a fresh checkout
 
 `lib/cosmwasm` is a git submodule (`Dragonmonk111/cosmwasm`). Without it
 the workspace does not resolve, so nothing in this plan can be compiled or
