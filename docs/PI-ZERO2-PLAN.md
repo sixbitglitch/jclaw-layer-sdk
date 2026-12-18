@@ -175,7 +175,107 @@ Exit: the estimates in §3 and §5 replaced by measured numbers.
 - No Pi joins a live roster outside a declared window (AGENTS.md rules
   9-11); no builds on seat hosts.
 
-## 8. Known blocker for working on this from a fresh checkout
+## 8. Scale — many small nodes without loading the seats
+
+### The constraint
+
+Every read surface today lives inside the consensus process, and the
+project has already paid for that once:
+
+- State-sync donors are source-locked by IP allowlist in two firewalls
+  per donor (AGENTS.md "Donor-2 live"). Each new joiner is a manual
+  firewall change on a live validator host. That is O(joiners) operator
+  work and does not scale past a handful.
+- The 2026-11-01 wedge was ~2,047 leaked client connections into one
+  seat's gRPC listener. A fleet of small clients pointed at seats is the
+  same failure, deliberately.
+- gRPC has no latest-block, no tx search and no finality subscription, so
+  clients must poll — which multiplies connections by poll rate.
+
+So: **light nodes never talk to seats.** Scale comes from a fan-out tier
+that seats do not know exists.
+
+### The property that makes fan-out cheap
+
+A finalized height's record (proposal, certificate, payload) is immutable
+and self-authenticating: any holder of the pinned group key and MAYO key
+set can check it (`hybrid_scheme.rs` verification, `tools/verify-cert`).
+The server handing it over therefore needs no trust and no per-client
+state. Immutable + self-authenticating = cacheable by anything: a plain
+HTTP cache, a static file host, another Pi.
+
+### Topology
+
+```
+seats (8-11, permissioned, source-locked)
+   |   few fixed connections, allowlisted
+edge followers (tier B, 3-5, non-roster, datacentre or Pi 5 class)
+   |   plain HTTP, cacheable, rate-limited at the proxy (deploy/edge Caddy)
+light clients (tier A, Pi Zero 2 class, unbounded count)
+   |   optional: light clients re-serve what they hold to neighbours
+```
+
+Seat-side load is fixed by the number of edges, not the number of
+clients. Sums: 5 edges x 1 persistent connection x 2 donor seats = 10
+connections into consensus processes, whether there are 10 light clients
+or 10,000.
+
+### What has to be built
+
+| # | Piece | Notes |
+|---|---|---|
+| S1 | Finality feed on the edge: `GET /finality/<height>` (immutable, cache forever) and `GET /finality/latest` (short max-age) | Served by the edge follower, fronted by the existing Caddy edge. Not on seats. |
+| S2 | One push stream on the edge for new finalizations | Removes polling. One long-lived connection per client, bounded per IP at the proxy. |
+| S3 | Edge follower as a config profile of tier B | gRPC query + S1/S2 on; never in the roster. |
+| S4 | Checkpoint bootstrap for tier A: start from a pinned (height, digest, group key) triple shipped in the release | A new light client verifies forward from the checkpoint; it does not replay history. |
+| S5 | Roster-change handling for tier A | Reshare preserves the group key (AGENTS.md rule 7), so BLS verification survives set changes. The MAYO key set does change — S5 is how a light client learns the new set and why it should believe it. Open design item; the largest unknown in this section. |
+| S6 | Connection discipline in every client we ship: one reused session, bounded retries with jitter, fd audit before soak | Postmortem rule 1 made into a test, not a habit. |
+
+### Per-client cost at the edge (targets, not measurements)
+
+- Certificate + proposal per height: under 2 KB *(estimate; depends on
+  how many MAYO signatures are carried — each is 186 bytes, so 6 carried
+  = 1,116 bytes plus the BLS part)*.
+- At ~2 blocks/s: ~4 KB/s per subscribed client. 1,000 clients = ~4 MB/s
+  from one edge *(estimate)*. A light client that only needs "is height N
+  final" can sample every Nth height and cut this proportionally.
+
+## 9. Deployment — one command, one file, no ceremony
+
+Today's install path (`dist/install.sh`) is amd64-only, pinned to an old
+release, and ends with "place node-<i>.toml + keys.json from your bundle"
+— it assumes a seat with DKG key material. A simple client has no keys
+and should need no bundle.
+
+### Target experience
+
+```
+curl -fsSL <release>/install.sh | sh -s -- light
+```
+
+and nothing else: no keys, no ports opened, no operator contact.
+
+### What has to be built
+
+| # | Piece | Notes |
+|---|---|---|
+| D1 | Release matrix adds `linux-arm64-a53` (and `linux-arm64-a76`) for `slay3rd` and `jc-light` | `release-slay3rd.yml` runs on one ubuntu-22.04 runner today. Built in CI only; sha256 published alongside, as now. |
+| D2 | `install.sh` picks the artifact from `uname -m` + CPU feature flags (`/proc/cpuinfo` `aes`), verifies against the manifest, installs a systemd unit | Same verify-before-install order as today. Refuses the a76 build on a board without `aes`. |
+| D3 | Role profiles compiled into the binary: `--profile light | follower | seat` | A profile is a set of defaults (cache sizes, threads, which listeners exist). `light` and `follower` need zero hand-written config. |
+| D4 | Chain parameters embedded per network: group key, MAYO key set, checkpoint, edge URLs | Removes the bundle for non-seat roles. Signed with the release key (`docs/RELEASE-KEY.json`). |
+| D5 | systemd unit with `MemoryMax`, `Restart=on-failure`, read-only root, no inbound listeners for `light` | A light client is outbound-only; nothing to firewall. |
+| D6 | Pi image recipe: stock 64-bit Raspberry Pi OS Lite + first-boot unit that runs D2 | Flash, power on, it follows the chain. |
+| D7 | Updates: client checks the release manifest signature and stages the new binary; applies on next restart | Light and follower roles only. Seats keep the coordinated window procedure (`ops/rollout`). |
+| D8 | Fleet view: optional, off by default, a light client can report height + version to an edge | So a fleet operator sees "N of M at tip" without logging into boards. |
+
+### Order
+
+D1 and D2 are needed by Phase 0 already (they are how the test build
+reaches the board). D3-D5 land with tier A (Phase 3). S1-S4 are the
+server half of tier A and land with it. S5 is designed before tier A is
+called done. D6-D8 follow once a single board works unattended for a week.
+
+## 10. Known blocker for working on this from a fresh checkout
 
 `lib/cosmwasm` is a git submodule (`Dragonmonk111/cosmwasm`). Without it
 the workspace does not resolve, so nothing in this plan can be compiled or
