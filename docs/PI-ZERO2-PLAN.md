@@ -275,7 +275,78 @@ reaches the board). D3-D5 land with tier A (Phase 3). S1-S4 are the
 server half of tier A and land with it. S5 is designed before tier A is
 called done. D6-D8 follow once a single board works unattended for a week.
 
-## 10. Known blocker for working on this from a fresh checkout
+## 10. Replacing internals while staying network-compatible
+
+Goal: swap out as many internal parts as possible for smaller, pure-Rust,
+low-memory ones, with zero change visible to peers, clients or the state
+root. The lockfile holds 650 packages today, several of them large C/C++
+builds.
+
+### The external contract (frozen)
+
+Anything a peer, a client or a verifier can observe. A replacement is
+acceptable only if every row stays byte-identical.
+
+| Surface | Defined by |
+|---|---|
+| P2P handshake and framing | `commonware-p2p` authenticated lookup |
+| Consensus messages, vote and certificate encodings | `commonware-consensus` simplex + `hybrid_scheme.rs` |
+| Block / payload bytes and digest | `app/slay3rd/src/block.rs` (digest identity is consensus-critical even when state is equal — AGENTS.md rule 12) |
+| Transaction format and sign bytes | `packages/cosmos`, `packages/std` |
+| State transition: results, events, **gas used** | `packages/app` + the wasm VM's metering |
+| `app_hash` | `packages/storage/src/fast_hash.rs` |
+| State-sync snapshot stream | `layer.sync.v1` proto |
+| gRPC / REST query surface | `packages/proto`, `grpc.rs` |
+
+Not part of the contract: on-disk layout, caches, threading, allocator,
+build toolchain, logging. Those are free to change; a node can always
+resync into a new layout.
+
+### Why the storage engine is the easy one
+
+`app_hash` is a running SHA-256 over the ordered stream of set/remove
+operations (`FastHasher`), not a hash over the database's structure. The
+engine underneath therefore has no influence on the state root, provided
+it returns the same values and iterates keys in the same byte order.
+Storage is already behind traits (`packages/storage/src/traits.rs`) with
+two implementations (`RockStore`, `MemoryStore`).
+
+### Replacement map
+
+Ordered by value for the Pi target divided by risk. One swap per release,
+never two at once.
+
+| # | Part today | Replace with | Why | Compatibility risk |
+|---|---|---|---|---|
+| R1 | RocksDB (C++, bindgen, libclang; default-tuned) | Pure-Rust store behind the existing storage traits. First candidate: `commonware-storage`, already vendored and linked for the consensus journal; fallback: a small embedded B-tree store | Largest memory and build-time item; removes the C++ toolchain | Low. Needs identical key iteration order and identical conflict semantics for the optimistic transaction path |
+| R2 | `cosmrs`, `cosmos-sdk-proto`, `cw-orch-core`, tendermint crates in the node path | Own prost structs in `packages/proto` | `packages/app/Cargo.toml` already notes these are pulled in "just for the responses"; drops a large dependency subtree | Low. Protobuf encoding must match field-for-field; covered by golden-byte tests |
+| R3 | OpenTelemetry / Jaeger / reqwest in the node build | Feature-gate off by default | Not needed on a small node | None (not externally visible) |
+| R4 | glibc dynamic binary | Static musl binary | One artifact runs on any Linux; ends the glibc-version failures of AGENTS.md rule 20 | None, but allocator choice (§6 item 11) becomes mandatory — musl's malloc is slow |
+| R5 | `sriracha-mayo` (C signer, cmake, per-CPU `-mcpu` pin) | Pure-Rust MAYO2 signer beside the existing pure-Rust verifier | Removes the last C build in the signing path and the CPU-pin class of crashes | Medium. Output only has to verify, not match bytes. It handles a secret key, so constant-time behaviour needs review under the existing MAYO audit plan before any seat uses it |
+| R6 | Streaming MAYO verify in the node | Cached expanded keys (§3) | Speed | Low; byte-identical cross-check |
+| R7 | tonic + axum + hyper for every role | Keep for follower and seat; tier A light client ships none of it (plain HTTP client only) | Binary size and memory on the Pi | None for light; surface unchanged for the rest |
+| R8 | `aws-lc-sys` and `ring` (two C crypto libraries) | Investigate which crate pulls each and whether pure-Rust backends can be selected | Build weight; cross-compile friction | Unknown until traced — cannot run `cargo tree` without the submodule |
+| R9 | wasmer singlepass (JIT) | Leave. Possible later: an interpreter for tier B only | Interpreter would cut memory and remove executable-memory needs | **High.** Gas used is consensus-visible and is produced by wasmer's metering (`cache.rs:42-47,245`). A different engine must charge the same gas for every contract, including the out-of-gas point. Only attempt with the differential replay below over the full chain history |
+| — | `commonware-consensus`, `commonware-p2p`, `blst` | Do not replace | They *are* the wire contract | — |
+
+### How each swap is proven
+
+1. **Golden vectors.** Before touching a part, record its outputs from the
+   current binary: encoded blocks, certificates, tx responses, protobuf
+   bytes, `app_hash` per height.
+2. **Differential replay.** Old and new binary execute the same recorded
+   g1 payloads from the same snapshot; compare `app_hash`, per-tx gas and
+   events at every height. Any difference fails the swap.
+3. **Shadow follower.** The new build follows live g1 as a non-roster
+   follower beside a reference node; digest parity checked with
+   `ops/rollout/fleet-parity.sh`-style comparison for 7 days.
+4. **Seats last.** A replaced part reaches a voting seat only after 1-3,
+   in a declared window, via the normal rollout.
+
+The replay harness in step 2 is the first thing to build: every swap in
+the table depends on it, and it is also the Phase 0 benchmark driver.
+
+## 11. Known blocker for working on this from a fresh checkout
 
 `lib/cosmwasm` is a git submodule (`Dragonmonk111/cosmwasm`). Without it
 the workspace does not resolve, so nothing in this plan can be compiled or
