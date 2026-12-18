@@ -1,0 +1,182 @@
+# Pi Zero 2 W target — runtime speed and memory plan
+
+Status: plan only. Nothing below has been built or measured yet. Every
+figure marked *(estimate)* is a guess from first principles, to be replaced
+by a measurement in Phase 0.
+
+## 1. The target
+
+Raspberry Pi Zero 2 W:
+
+| | Pi Zero 2 W | Current min spec (`main.rs:157-159`) |
+|---|---|---|
+| CPU | 4 x Cortex-A53 @ 1.0 GHz | 4 cores |
+| RAM | 512 MB | 8 GiB |
+| Disk | microSD | 50 GiB free |
+| Network | 2.4 GHz 802.11n only | — |
+| ARMv8 crypto extensions (AES/SHA/PMULL) | **none** | assumed by the arm64 build |
+
+RAM is 1/16 of today's stated minimum. That is the binding constraint;
+CPU is second; SD write endurance is third.
+
+## 2. What blocks it today (from the code)
+
+| # | Finding | Where | Effect on a Pi Zero 2 |
+|---|---|---|---|
+| B1 | arm64 build pins `target-cpu=cortex-a76` and MAYO-C `-mcpu=cortex-a76+crypto` | `docker/Dockerfile.slay3rd-arm64` | Illegal instruction at start. A53 has no AES/SHA instructions. |
+| B2 | Wasm module memory cache capped at 500 MiB, 32 MiB per instance | `packages/app/src/wasm/vm/cache.rs:17-18` | Cap is 98% of total RAM. Out-of-memory kill once enough contracts are loaded. |
+| B3 | RocksDB opened with library defaults + `increase_parallelism(8)` + mmap reads and writes, no bounded block cache | `packages/storage/src/rocks/mod.rs:31,53-67` | 8 background threads on 4 cores; default 64 MiB memtables; mmap'd writes on SD. |
+| B4 | MAYO public key re-expanded with software AES on **every** signature check | `packages/junoclaw-mayo-verify/src/verify.rs:251-273`, called from `hybrid_scheme.rs:553,610,699` | Largest avoidable CPU cost, see §3. |
+| B5 | `lto = false`, default codegen units, no `strip` | `Cargo.toml [profile.release]` | Slower and larger binary than necessary (amd64 binary is 38.5 MiB). |
+| B6 | Tokio runner uses default worker count; gRPC shares it unless `query_threads` is set | `main.rs:872-874`, `config.rs:159-163` | Queries compete with consensus on 4 slow cores. |
+| B7 | System allocator (glibc malloc) | no `#[global_allocator]` in the node | Fragmentation matters at 512 MB. |
+
+## 3. The MAYO hot path (B4) — sums
+
+MAYO2 as used here (186-byte signatures): n = 81, m = 64, o = 17, v = 64.
+
+- P1 packed = m x v(v+1)/2 / 2 = 64 x 2080 / 2 = 66,560 bytes
+- P2 packed = m x v x o / 2 = 64 x 64 x 17 / 2 = 34,816 bytes
+- AES-128-CTR output per verification = 101,376 bytes = 6,336 AES blocks
+
+Software AES on an A53 with the constant-time `aes` crate: ~80 cycles/byte
+*(estimate)*. 101,376 x 80 = ~8.1M cycles = ~8 ms per verification at 1 GHz
+*(estimate)*.
+
+Per block the node checks each seat's notarize and finalize vote plus the
+certificate's carried MAYO signatures. With 8 seats that is on the order of
+16-24 verifications = ~130-190 ms of AES alone per ~500 ms block
+*(estimate)* — 26-38% of one core spent regenerating data that never
+changes.
+
+The roster's MAYO public keys are fixed between reshares. Expand each once
+at scheme construction and keep it:
+
+- per key: (2080 + 1088 + 153) m-vectors x 32 bytes = 106,272 bytes
+- 8 seats: ~850 KB total
+
+Cost: ~850 KB RAM. Saving: all AES work in the consensus hot path. This is
+not a consensus change — same inputs, same accept/reject — but the cached
+path must be proven byte-identical to the streaming path (the existing
+`test_mayo2_expand_pk_matches_c` cross-check is the model). The on-chain
+contract copy of the verifier keeps the streaming path (it is the
+low-memory variant and must stay in sync per the crate's header note).
+
+## 4. Which node a Pi Zero 2 should be
+
+Three tiers, cheapest first. Recommendation: ship A, then B, and treat C as
+an experiment that has to earn its seat with soak data.
+
+**A. Certificate-verifying light client.** No wasm VM, no RocksDB, no
+execution. Follows finality by fetching certificates from donor gRPC and
+checking the BLS threshold signature + MAYO quorum (`tools/verify-cert`
+and `hybrid_scheme.rs` already hold the logic). Memory: single-digit MB
+*(estimate)*. This is the honest "fastest lightweight client" and fits a
+Pi Zero 2 with room to spare.
+
+**B. Executing follower (non-voting).** Full data plane and state, no
+votes. Needs B1-B7 fixed. Today's `[observer]` mode drops votes but still
+occupies a roster slot (`config.rs:186-198`); a follower outside the
+roster is a separate piece of work to scope.
+
+**C. Voting seat.** B plus timing margin. Risks specific to this board:
+2.4 GHz Wi-Fi latency (seats with slow links already lose the certificate
+race — AGENTS.md "Bitmap semantics"), SD write stalls during journal
+fsync, and thermal throttling. Not to be attempted on a live roster until
+B has soaked; change-control rules 9-11 apply.
+
+## 5. Memory budget for tier B (512 MB)
+
+Target: resident set under 300 MB, leaving ~150 MB for kernel and page
+cache. All rows are targets, not measurements.
+
+| Component | Today | Target |
+|---|---|---|
+| Wasm module cache cap | 500 MiB | 48 MiB (configurable) |
+| Wasm instance limit | 32 MiB | 32 MiB (consensus-visible — do not change; see §7) |
+| RocksDB memtables | 64 MiB x up to 2 | 8 MiB x 2 |
+| RocksDB block cache | library default | 16 MiB fixed LRU |
+| RocksDB background threads | 8 | 2 |
+| Consensus journal buffers | 2 x (1 MiB + 1 MiB) + 256 KiB page cache | unchanged |
+| Expanded MAYO keys | 0 | ~0.85 MiB |
+| Binary text | 38.5 MiB (amd64) | under 25 MiB with LTO + strip *(estimate)* |
+| Sum of the bounded caches | ~630 MiB+ | ~81 MiB |
+
+Sum of target caches: 48 + 16 + 16 + 0.85 = ~81 MiB, leaving ~220 MB of
+the 300 MB target for instances, heap, stacks and mapped text.
+
+## 6. Work plan
+
+### Phase 0 — measure first (no node changes)
+
+1. Build for the board: new `docker/Dockerfile.slay3rd-pizero2` with
+   `-C target-cpu=cortex-a53` and MAYO-C `-mcpu=cortex-a53` (no `+crypto`,
+   `ENABLE_AESNEON` off). Built in CI, not on a seat host (rule 13 / the
+   no-builds policy).
+2. Microbenchmarks on the real board: MAYO2 verify, BLS threshold verify,
+   SHA-256 throughput, one contract execute with a cold and a warm module.
+3. Replay a recorded window of g1 blocks as a follower under
+   `systemd MemoryMax=400M` and record resident set, CPU per block, and
+   fsync latency on the SD card.
+
+Exit: the estimates in §3 and §5 replaced by measured numbers.
+
+### Phase 1 — make it boot and stay alive (config only, no behaviour change)
+
+4. Low-memory knobs in `node.toml`: wasm cache MB, RocksDB memtable/block
+   cache/background threads, tokio worker count. Defaults unchanged for
+   existing seats.
+5. `NUM_CPUS` in the RocksDB options taken from the host instead of the
+   constant 8.
+6. Min-spec check gets a named low-power profile so the board does not log
+   three warnings every boot.
+7. SD protection: mmap writes off in the low-power profile, WAL and logs
+   sized down, optional journal directory on separate media.
+
+### Phase 2 — speed
+
+8. Cached expanded MAYO keys (§3), with a byte-identical cross-check test
+   against the streaming path.
+9. Build profile for release artifacts: `lto = "fat"`, `codegen-units = 1`,
+   `strip = true`. `panic` stays `unwind` and `overflow-checks` stays on —
+   both are relied on for fault containment.
+10. `query_threads = 1` default in the low-power profile so gRPC cannot
+    starve consensus; evaluate `Sequential` vs a 2-thread strategy for
+    batch vote verification once Phase 0 numbers exist.
+11. Allocator trial (jemalloc or mimalloc with tight decay) measured
+    against resident set, kept only if it wins.
+12. Wasm: confirm singlepass emits for aarch64 A53 and measure compile
+    time per contract; if cold compiles exceed the block budget, pre-warm
+    the on-disk module cache at state-sync time.
+
+### Phase 3 — tier A light client
+
+13. `jc-light` binary: certificate fetch + BLS/MAYO verification only,
+    sharing `hybrid_scheme` verification code; no VM, no RocksDB.
+14. Trust model written down: what it verifies (finality certificates
+    against a pinned group key and MAYO key set) and what it does not
+    (execution).
+
+### Phase 4 — soak and decide on tier C
+
+15. Follower soak on devnet, then as a non-roster follower of g1: 7 days,
+    with finalization lag and resident set recorded.
+16. Only then decide whether a Pi Zero 2 gets a vote.
+
+## 7. Guardrails
+
+- Nothing consensus-visible changes: gas metering, the 32 MiB instance
+  limit, wasm capabilities, block and certificate encodings stay as they
+  are. Module-cache warmth is node-local by design
+  (`cache.rs` `ensure_cached`), so shrinking the cache is safe; changing
+  the instance limit is not.
+- The dead-variant wedge harness (`app/slay3rd/tests/dead_variant_wedge.rs`)
+  and the MAYO C cross-check tests must pass on the A53 build.
+- No Pi joins a live roster outside a declared window (AGENTS.md rules
+  9-11); no builds on seat hosts.
+
+## 8. Known blocker for working on this from a fresh checkout
+
+`lib/cosmwasm` is a git submodule (`Dragonmonk111/cosmwasm`). Without it
+the workspace does not resolve, so nothing in this plan can be compiled or
+tested until the submodule is available to the build environment.
