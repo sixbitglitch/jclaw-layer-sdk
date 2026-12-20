@@ -154,10 +154,13 @@ pub struct App<T: PersistentStorage> {
     /// executed against.
     consensus_state_generation: u64,
 
-    /// The most recent block executed without committing, kept so that its
-    /// finalization can commit the recorded writes instead of executing the
-    /// block a second time. See `stage_finalize_block`.
-    staged_block: Option<StagedBlock>,
+    /// Blocks executed without committing, kept so that the finalization of
+    /// any one of them can commit its recorded writes instead of executing
+    /// the block a second time. See `stage_finalize_block`. Every entry was
+    /// executed against the current `consensus_state_generation`; the list is
+    /// emptied whenever that changes, and holds at most
+    /// `MAX_STAGED_BLOCKS` entries, oldest dropped first.
+    staged_blocks: Vec<StagedBlock>,
 
     data: Option<InnerData>,
 }
@@ -203,6 +206,12 @@ impl std::fmt::Debug for StagedBlock {
             .finish()
     }
 }
+
+/// How many executed-but-uncommitted blocks are kept at once. Under view
+/// churn several different payloads can be proposed at the same height
+/// before one is finalized; each holds its write log and a pending tree
+/// update, so the number is kept small.
+const MAX_STAGED_BLOCKS: usize = 4;
 
 /// What `finalize_block_impl` does with the executed block.
 enum FinalizeMode {
@@ -327,7 +336,7 @@ impl<T: PersistentStorage + 'static> App<T> {
             min_gas_price: None,
             state_tree: None,
             consensus_state_generation: 0,
-            staged_block: None,
+            staged_blocks: Vec::new(),
             data: None,
         }
     }
@@ -732,7 +741,7 @@ impl<T: PersistentStorage + 'static> App<T> {
         full_block: Block,
         payload: Option<Vec<u8>>,
     ) -> PulsarResult<FinalizeBlockResponse<PulsarError>> {
-        self.staged_block = None;
+        self.staged_blocks.clear();
         self.finalize_block_impl(full_block, payload, FinalizeMode::Commit)
     }
 
@@ -740,7 +749,7 @@ impl<T: PersistentStorage + 'static> App<T> {
     /// the earlier state may be used any more.
     fn consensus_state_changed(&mut self) {
         self.consensus_state_generation = self.consensus_state_generation.wrapping_add(1);
-        self.staged_block = None;
+        self.staged_blocks.clear();
     }
 
     /// `simulate_finalize_block` that also keeps the executed block, under
@@ -750,14 +759,15 @@ impl<T: PersistentStorage + 'static> App<T> {
     /// Nothing is committed here. If the same block is later finalized
     /// through `finalize_staged_block_with_payload` while committed state is
     /// still what this ran against, its recorded writes are committed as-is
-    /// instead of executing the block again. Only the latest staged block is
-    /// kept.
+    /// instead of executing the block again. Up to `MAX_STAGED_BLOCKS`
+    /// different blocks are kept, so staging a sibling does not discard an
+    /// earlier one.
     pub fn stage_finalize_block(
         &mut self,
         full_block: Block,
         identity: [u8; 32],
     ) -> PulsarResult<[u8; 32]> {
-        self.staged_block = None;
+        self.staged_blocks.retain(|staged| staged.identity != identity);
         let response =
             self.finalize_block_impl(full_block, None, FinalizeMode::Stage { identity })?;
         let root: [u8; 32] = response
@@ -765,7 +775,11 @@ impl<T: PersistentStorage + 'static> App<T> {
             .as_slice()
             .try_into()
             .map_err(|_| StdError::generic_err("state root is not 32 bytes"))?;
-        if let Some(staged) = self.staged_block.as_mut() {
+        if let Some(staged) = self
+            .staged_blocks
+            .iter_mut()
+            .find(|staged| staged.identity == identity)
+        {
             staged.response = response;
         }
         Ok(root)
@@ -784,7 +798,7 @@ impl<T: PersistentStorage + 'static> App<T> {
         payload: Option<Vec<u8>>,
         identity: [u8; 32],
     ) -> PulsarResult<FinalizeBlockResponse<PulsarError>> {
-        let usable = self.staged_block.as_ref().is_some_and(|staged| {
+        let usable_position = self.staged_blocks.iter().position(|staged| {
             staged.identity == identity
                 && staged.state_generation == self.consensus_state_generation
                 && staged.block.height == full_block.height
@@ -792,9 +806,13 @@ impl<T: PersistentStorage + 'static> App<T> {
                 && staged.transaction_count == full_block.txs.len()
                 && self.state_tree.is_some()
         });
-        match self.staged_block.take() {
-            Some(staged) if usable => self.commit_staged_block(staged, payload),
-            _ => self.finalize_block_impl(full_block, payload, FinalizeMode::Commit),
+        // Whichever way the block is committed, committed state moves, so
+        // nothing else staged can be used afterwards.
+        let staged = usable_position.map(|position| self.staged_blocks.swap_remove(position));
+        self.staged_blocks.clear();
+        match staged {
+            Some(staged) => self.commit_staged_block(staged, payload),
+            None => self.finalize_block_impl(full_block, payload, FinalizeMode::Commit),
         }
     }
 
@@ -1046,7 +1064,10 @@ impl<T: PersistentStorage + 'static> App<T> {
             // As Simulate, but the recorded writes are kept for finalization.
             // The caller puts the response in once it has read the root.
             FinalizeMode::Stage { identity } => {
-                self.staged_block = Some(StagedBlock {
+                if self.staged_blocks.len() >= MAX_STAGED_BLOCKS {
+                    self.staged_blocks.remove(0);
+                }
+                self.staged_blocks.push(StagedBlock {
                     identity,
                     state_generation: self.consensus_state_generation,
                     block,
@@ -1640,11 +1661,45 @@ impl<T: PersistentStorage + 'static> App<T> {
         expected_root: &[u8; 32],
         tip_payload: &[u8],
     ) -> PulsarResult<()> {
-        if !verify_snapshot_root(records, expected_root) {
-            return Err(
-                StdError::generic_err("snapshot root mismatch — refusing to adopt state").into(),
-            );
-        }
+        // The state tree can be taken straight from the verified records
+        // (no second scan of the imported state) when the records are
+        // exactly what a scan would return: strictly ascending consensus
+        // keys, written into a store that held no consensus key before.
+        let records_are_scan_ordered = records
+            .iter()
+            .all(|(key, _)| key.first() != Some(&b'_'))
+            && records.windows(2).all(|pair| pair[0].0 < pair[1].0);
+        // Leaf hashes in record order, kept only when that is already the
+        // sorted order the root is defined over.
+        let leaves: Vec<[u8; 32]> = if records_are_scan_ordered {
+            let leaves: Vec<[u8; 32]> = records
+                .iter()
+                .map(|(key, value)| leaf_hash(key, value))
+                .collect();
+            if merkle_root_parallel(leaves.clone()) != *expected_root {
+                return Err(StdError::generic_err(
+                    "snapshot root mismatch — refusing to adopt state",
+                )
+                .into());
+            }
+            leaves
+        } else {
+            if !verify_snapshot_root(records, expected_root) {
+                return Err(StdError::generic_err(
+                    "snapshot root mismatch — refusing to adopt state",
+                )
+                .into());
+            }
+            Vec::new()
+        };
+        let store_was_empty = {
+            let reader = self.storage.reader();
+            let empty = consensus_entries(&reader, &GasMeter::infinite())?
+                .next()
+                .is_none();
+            reader.abort();
+            empty
+        };
 
         let mut writer = self.storage.writer();
         let meter = GasMeter::infinite();
@@ -1665,6 +1720,25 @@ impl<T: PersistentStorage + 'static> App<T> {
         self.state_tree = None; // imported writes bypassed the tracker
         self.logic.wasm.forget_committed_code();
         self.consensus_state_changed();
+        if records_are_scan_ordered && store_was_empty {
+            let entries: Vec<(Vec<u8>, [u8; 32])> = records
+                .iter()
+                .map(|(key, _)| key.clone())
+                .zip(leaves)
+                .collect();
+            if let Ok(tree) = StateTree::from_sorted_entries(entries) {
+                // Same leaves in the same order as the check above, so the
+                // same root; anything else falls back to the scan.
+                if tree.root() == *expected_root {
+                    self.logic
+                        .wasm
+                        .note_code_committed(crate::wasm::Wasm::code_checksums_among(
+                            records.iter().map(|(key, _)| key.as_slice()),
+                        ));
+                    self.state_tree = Some(tree);
+                }
+            }
+        }
         self.store_state_root()?;
         Ok(())
     }
@@ -2283,7 +2357,7 @@ mod tests {
         let staged_response = staged
             .finalize_staged_block_with_payload(clone_block(&block), Some(payload.clone()), identity)
             .unwrap();
-        assert!(staged.staged_block.is_none());
+        assert!(staged.staged_blocks.is_empty());
         assert_eq!(
             format!("{:?}", staged_response.events),
             format!("{:?}", direct_response.events)
@@ -2354,7 +2428,7 @@ mod tests {
         other_identity
             .finalize_staged_block_with_payload(clone_block(&block), Some(payload.clone()), [2u8; 32])
             .unwrap();
-        assert!(other_identity.staged_block.is_none());
+        assert!(other_identity.staged_blocks.is_empty());
         assert_eq!(storage_dump(&other_identity), storage_dump(&plain));
 
         // A sibling is finalized instead: the staged block is gone, and
@@ -2367,12 +2441,54 @@ mod tests {
             chain_with_pending_transfer(MemoryStore::default(), "/tmp/slay3r/staged-drop-sib-b");
         sibling.stage_finalize_block(clone_block(&block), [3u8; 32]).unwrap();
         sibling.finalize_block(empty_block(2, 1690406620)).unwrap();
-        assert!(sibling.staged_block.is_none());
+        assert!(sibling.staged_blocks.is_empty());
         assert_eq!(storage_dump(&sibling), storage_dump(&sibling_plain));
         assert!(sibling
             .finalize_staged_block_with_payload(clone_block(&block), Some(payload), [3u8; 32])
             .is_err());
         assert_eq!(storage_dump(&sibling), storage_dump(&sibling_plain));
+    }
+
+    /// Staging a sibling keeps the block staged before it: finalizing the
+    /// earlier one still commits from its staged execution, and the result
+    /// is what a chain that never staged anything gets.
+    #[test]
+    fn staging_a_sibling_keeps_the_earlier_staged_block() {
+        let payload = b"consensus payload bytes".to_vec();
+        let (mut plain, block) =
+            chain_with_pending_transfer(MemoryStore::default(), "/tmp/slay3r/staged-multi-plain");
+        let plain_response = plain
+            .finalize_block_with_payload(clone_block(&block), Some(payload.clone()))
+            .unwrap();
+
+        let (mut staged, _) =
+            chain_with_pending_transfer(MemoryStore::default(), "/tmp/slay3r/staged-multi-staged");
+        staged.stage_finalize_block(clone_block(&block), [1u8; 32]).unwrap();
+        staged
+            .stage_finalize_block(empty_block(2, 1690406620), [2u8; 32])
+            .unwrap();
+        assert_eq!(staged.staged_blocks.len(), 2);
+        let generation_before = staged.consensus_state_generation;
+        let staged_response = staged
+            .finalize_staged_block_with_payload(clone_block(&block), Some(payload), [1u8; 32])
+            .unwrap();
+        // Committed without a second execution: one generation step, and
+        // nothing staged survives the commit.
+        assert_eq!(staged.consensus_state_generation, generation_before + 1);
+        assert!(staged.staged_blocks.is_empty());
+        assert_eq!(staged_response.app_hash, plain_response.app_hash);
+        assert_eq!(staged_response.tx_results.len(), plain_response.tx_results.len());
+        assert_eq!(storage_dump(&staged), storage_dump(&plain));
+
+        // The list is bounded.
+        let (mut bounded, _) =
+            chain_with_pending_transfer(MemoryStore::default(), "/tmp/slay3r/staged-multi-bound");
+        for identity in 0..(MAX_STAGED_BLOCKS as u8 + 3) {
+            bounded
+                .stage_finalize_block(empty_block(2, 1690406620), [identity; 32])
+                .unwrap();
+        }
+        assert_eq!(bounded.staged_blocks.len(), MAX_STAGED_BLOCKS);
     }
 
     /// A1 regression: the state root is computed inside the block commit and
@@ -3190,5 +3306,32 @@ mod tests {
         for (a, b) in re.chunks.iter().zip(&exp.chunks) {
             assert_eq!(a.data, b.data);
         }
+
+        // The tree was taken from the verified records, and it is the tree
+        // a scan of the imported state builds: same root now, and the same
+        // root as the producer after the next block.
+        let imported_root = joiner
+            .state_tree
+            .as_ref()
+            .expect("import builds the tree from its records")
+            .root();
+        joiner.state_tree = None;
+        joiner.rebuild_state_tree().unwrap();
+        assert_eq!(joiner.state_tree.as_ref().unwrap().root(), imported_root);
+        let mut second_joiner = App::new(
+            MemoryStore::default(),
+            StateMachine::new(&AppConfig::new("/tmp/slay3r/snap_import_joiner_2")),
+        );
+        second_joiner
+            .snapshot_import(block.clone(), &records, &exp.state_root, b"tip-payload")
+            .unwrap();
+        let next_seconds = block.time.seconds() + 5;
+        let producer_next = producer
+            .finalize_block(empty_block(exp.height + 1, next_seconds))
+            .unwrap();
+        let joiner_next = second_joiner
+            .finalize_block(empty_block(exp.height + 1, next_seconds))
+            .unwrap();
+        assert_eq!(joiner_next.app_hash, producer_next.app_hash);
     }
 }
