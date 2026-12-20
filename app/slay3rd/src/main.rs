@@ -1265,9 +1265,21 @@ let participants = match commonware_utils::ordered::Set::try_from(participant_ke
 
     // Attempt to load state; if none exists, initialize from genesis.
     use layer_app::AppLoadError;
+    // The state tree written at the last clean shutdown, if any. It is used
+    // only when it matches the committed state root exactly; otherwise the
+    // tree is built by scanning state, as before.
+    let state_tree_snapshot_path =
+        std::path::PathBuf::from(&config.data_dir).join("state-tree.snapshot");
     match app.load_from_storage() {
         Ok(()) => {
             info!("App loaded from existing storage");
+            let load_start = std::time::Instant::now();
+            if app.load_state_tree_snapshot(&state_tree_snapshot_path) {
+                info!(
+                    load_ms = load_start.elapsed().as_millis() as u64,
+                    "state tree loaded from the shutdown snapshot (no state scan)"
+                );
+            }
             if config.state_sync.is_some() {
                 warn!("[state_sync] is configured but stored state already \
                        exists — sync skipped. To discard local state and \
@@ -2547,9 +2559,51 @@ let participants = match commonware_utils::ordered::Set::try_from(participant_ke
         "Consensus engine started with authenticated P2P and gRPC server."
     );
 
-    // Wait for shutdown signal (Ctrl+C).
+    // Wait for a shutdown signal: Ctrl+C, or SIGTERM (what `docker stop`
+    // and systemd send).
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    result = tokio::signal::ctrl_c() => match result {
+                        Ok(()) => info!("Shutdown signal received — stopping slay3rd"),
+                        Err(e) => warn!(error = %e, "Error waiting for shutdown signal"),
+                    },
+                    _ = terminate.recv() => info!("SIGTERM received — stopping slay3rd"),
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "Cannot listen for SIGTERM — waiting for Ctrl+C only");
+                if let Err(e) = tokio::signal::ctrl_c().await {
+                    warn!(error = %e, "Error waiting for shutdown signal");
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
     match tokio::signal::ctrl_c().await {
         Ok(()) => info!("Shutdown signal received — stopping slay3rd"),
         Err(e) => warn!(error = %e, "Error waiting for shutdown signal"),
+    }
+
+    // Save the state tree so the next start does not scan state to rebuild
+    // it. Holding the read lock keeps block execution out while the file is
+    // written, so it describes exactly the committed state. Bounded: a
+    // supervisor that kills the process mid-write leaves only a temporary
+    // file, and the next start scans as before.
+    let save_start = std::time::Instant::now();
+    let saved = match tokio::time::timeout(Duration::from_secs(5), app_arc.read()).await {
+        Ok(app) => Some(app.save_state_tree_snapshot(&state_tree_snapshot_path)),
+        Err(_) => None,
+    };
+    match saved {
+        Some(Ok(true)) => info!(
+            save_ms = save_start.elapsed().as_millis() as u64,
+            "state tree saved for the next start"
+        ),
+        Some(Ok(false)) => {}
+        Some(Err(e)) => warn!(error = %e, "state tree not saved — next start will scan state"),
+        None => warn!("state tree not saved (app busy) — next start will scan state"),
     }
 }

@@ -249,6 +249,11 @@ const APP_STATE: Item<AppState> = Item::new("state");
 // _ prefix ensures it is not included in the app hash
 const LAST_BLOCK: Item<BlockInfo> = Item::new("_last_block");
 
+/// First bytes of a state tree snapshot file (`save_state_tree_snapshot`).
+const STATE_TREE_SNAPSHOT_MAGIC: &[u8; 8] = b"JCTREE01";
+/// A key longer than this in a snapshot file means the file is damaged.
+const STATE_TREE_SNAPSHOT_MAX_KEY_BYTES: usize = 1 << 20;
+
 /// Storage key prefix for BLS certificates keyed by block height.
 /// The "_" prefix follows the same convention as LAST_BLOCK — it excludes
 /// the certificate from app_hash computation. Certificate delivery timing
@@ -1467,6 +1472,112 @@ impl<T: PersistentStorage + 'static> App<T> {
         Ok(())
     }
 
+    /// Write the state tree's keys and leaf hashes to `path`, so the next
+    /// start can load them instead of scanning and hashing all of state
+    /// (`load_state_tree_snapshot`). Meant for a clean shutdown: the file
+    /// describes committed state at the moment it is written and is only
+    /// accepted while that is still the committed state. Returns `false`
+    /// when there is no tree to write.
+    ///
+    /// Layout: magic, height (u64 LE), root, key count (u64 LE), then per
+    /// key a u32 LE length, the key, and its 32-byte leaf hash; last, the
+    /// SHA-256 of everything before it. Written to a temporary file, synced
+    /// and renamed, so a partial file is never found under `path`.
+    pub fn save_state_tree_snapshot(&self, path: &std::path::Path) -> std::io::Result<bool> {
+        use std::io::Write;
+        let (Some(tree), Some(data)) = (self.state_tree.as_ref(), self.data.as_ref()) else {
+            return Ok(false);
+        };
+        let temporary_path = path.with_extension("tmp");
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&temporary_path)?);
+        let mut checksum = Sha256::new();
+        let mut write = |bytes: &[u8]| -> std::io::Result<()> {
+            checksum.update(bytes);
+            file.write_all(bytes)
+        };
+        write(STATE_TREE_SNAPSHOT_MAGIC)?;
+        write(&data.block.height.to_le_bytes())?;
+        write(&tree.root())?;
+        write(&(tree.key_count() as u64).to_le_bytes())?;
+        for (key, leaf) in tree.entries() {
+            write(&(key.len() as u32).to_le_bytes())?;
+            write(key)?;
+            write(leaf)?;
+        }
+        let checksum: [u8; 32] = checksum.finalize().into();
+        file.write_all(&checksum)?;
+        let file = file.into_inner().map_err(|error| error.into_error())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary_path, path)?;
+        Ok(true)
+    }
+
+    /// Load a tree written by `save_state_tree_snapshot`. The file is used
+    /// only if its checksum holds, its height is the committed height, and
+    /// the root of the tree built from it equals the committed
+    /// `_state_root`; in every other case it is ignored and the tree is
+    /// built by scanning state as before. The file is removed either way —
+    /// it is stale as soon as the next block commits. Returns whether the
+    /// tree was taken from the file.
+    pub fn load_state_tree_snapshot(&mut self, path: &std::path::Path) -> bool {
+        let loaded = self.read_state_tree_snapshot(path);
+        let _ = std::fs::remove_file(path);
+        match loaded {
+            Some(tree) => {
+                self.logic
+                    .wasm
+                    .note_code_committed(crate::wasm::Wasm::code_checksums_among(
+                        tree.entries().map(|(key, _)| key),
+                    ));
+                self.state_tree = Some(tree);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn read_state_tree_snapshot(&self, path: &std::path::Path) -> Option<StateTree> {
+        use std::io::Read;
+        let committed_height = self.data.as_ref()?.block.height;
+        let committed_root = self.state_root()?;
+        let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+        let mut checksum = Sha256::new();
+        let mut read = |length: usize| -> Option<Vec<u8>> {
+            let mut bytes = vec![0u8; length];
+            file.read_exact(&mut bytes).ok()?;
+            checksum.update(&bytes);
+            Some(bytes)
+        };
+        if read(STATE_TREE_SNAPSHOT_MAGIC.len())? != STATE_TREE_SNAPSHOT_MAGIC {
+            return None;
+        }
+        let height = u64::from_le_bytes(read(8)?.try_into().ok()?);
+        let root: [u8; 32] = read(32)?.try_into().ok()?;
+        if height != committed_height || root != committed_root {
+            return None;
+        }
+        let key_count = u64::from_le_bytes(read(8)?.try_into().ok()?);
+        let mut entries: Vec<(Vec<u8>, [u8; 32])> = Vec::new();
+        for _ in 0..key_count {
+            let key_length = u32::from_le_bytes(read(4)?.try_into().ok()?) as usize;
+            if key_length > STATE_TREE_SNAPSHOT_MAX_KEY_BYTES {
+                return None;
+            }
+            let key = read(key_length)?;
+            let leaf: [u8; 32] = read(32)?.try_into().ok()?;
+            entries.push((key, leaf));
+        }
+        let expected_checksum: [u8; 32] = checksum.finalize().into();
+        let mut stored_checksum = [0u8; 32];
+        file.read_exact(&mut stored_checksum).ok()?;
+        if stored_checksum != expected_checksum {
+            return None;
+        }
+        let tree = StateTree::from_sorted_entries(entries).ok()?;
+        (tree.root() == committed_root).then_some(tree)
+    }
+
     /// Returns the wall-clock ms spent rebuilding the tree (0 when it was
     /// already built) so callers can attribute the cold-path cost.
     fn ensure_state_tree(&mut self) -> PulsarResult<u64> {
@@ -2139,7 +2250,7 @@ mod tests {
     #[test]
     fn transaction_workflow_memory() {
         let storage = MemoryStore::default();
-        transaction_workflow(storage);
+        transaction_workflow(storage, "/tmp/slay3r/transaction_workflow_memory");
     }
 
     #[cfg(feature = "rocksdb")]
@@ -2152,7 +2263,10 @@ mod tests {
 
         // create rocksdb store and run same tests
         let storage = layer_storage::RockStore::open(path);
-        transaction_workflow(storage);
+        // Its own wasm cache directory: sharing one with the memory variant,
+        // which runs at the same time, crashed the test binary with SIGBUS
+        // in 8 of 40 runs of the pair.
+        transaction_workflow(storage, "/tmp/slay3r/transaction_workflow_rocksdb");
     }
 
     /// Measurement, not a pass/fail test: what the per-block root cost was
@@ -2491,6 +2605,57 @@ mod tests {
         assert_eq!(bounded.staged_blocks.len(), MAX_STAGED_BLOCKS);
     }
 
+    /// A tree saved at shutdown and loaded at the next start is the tree a
+    /// scan builds; a file for any other state, or a damaged one, is ignored.
+    #[test]
+    fn state_tree_snapshot_roundtrip_and_rejection() {
+        let directory = std::path::PathBuf::from("/tmp/slay3r/state-tree-snapshot");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("state-tree.snapshot");
+
+        let (mut app, block) =
+            chain_with_pending_transfer(MemoryStore::default(), "/tmp/slay3r/state-tree-snap-app");
+        assert!(app.save_state_tree_snapshot(&path).unwrap());
+        let saved = std::fs::read(&path).unwrap();
+        let scanned_root = app.state_tree.as_ref().unwrap().root();
+
+        // Same committed state: accepted, removed, and identical.
+        app.state_tree = None;
+        assert!(app.load_state_tree_snapshot(&path));
+        assert!(!path.exists());
+        assert_eq!(app.state_tree.as_ref().unwrap().root(), scanned_root);
+        let loaded_response = app.finalize_block(clone_block(&block)).unwrap();
+        let (mut plain, _) =
+            chain_with_pending_transfer(MemoryStore::default(), "/tmp/slay3r/state-tree-snap-plain");
+        let plain_response = plain.finalize_block(clone_block(&block)).unwrap();
+        assert_eq!(loaded_response.app_hash, plain_response.app_hash);
+        assert_eq!(storage_dump(&app), storage_dump(&plain));
+
+        // The old file no longer describes committed state: ignored.
+        std::fs::write(&path, &saved).unwrap();
+        app.state_tree = None;
+        assert!(!app.load_state_tree_snapshot(&path));
+        assert!(app.state_tree.is_none());
+        assert!(!path.exists());
+
+        // A damaged file for the right state: ignored.
+        let (mut damaged_app, _) =
+            chain_with_pending_transfer(MemoryStore::default(), "/tmp/slay3r/state-tree-snap-bad");
+        let mut damaged = saved.clone();
+        let middle = damaged.len() / 2;
+        damaged[middle] ^= 0x01;
+        std::fs::write(&path, &damaged).unwrap();
+        damaged_app.state_tree = None;
+        assert!(!damaged_app.load_state_tree_snapshot(&path));
+        std::fs::write(&path, &saved[..saved.len() - 7]).unwrap();
+        assert!(!damaged_app.load_state_tree_snapshot(&path));
+        // And the intact file is accepted by a second app on the same state.
+        std::fs::write(&path, &saved).unwrap();
+        assert!(damaged_app.load_state_tree_snapshot(&path));
+        assert_eq!(damaged_app.state_tree.as_ref().unwrap().root(), scanned_root);
+    }
+
     /// A1 regression: the state root is computed inside the block commit and
     /// must equal a fresh post-commit computation; the payload sidecar lands
     /// in the same commit; neither sidecar affects app_hash.
@@ -2652,7 +2817,7 @@ mod tests {
     // run check_tx
     // run finalize_block
     // query account + balances for update
-    fn transaction_workflow<T: PersistentStorage + 'static>(storage: T) {
+    fn transaction_workflow<T: PersistentStorage + 'static>(storage: T, cache_path: &str) {
         let sender = must_id("juno1pkptre7fdkl6gfrzlesjjvhxhlc3r4gmdyychx");
         let recipient = must_id("juno1y5hl7x8hxl72dc9gu920eaz6l7vhl0luag99fr");
         let denom: &str = "ujclaw";
@@ -2675,7 +2840,7 @@ mod tests {
             },
         };
         // TODO: remove from App args, build inside (with config)
-        let logic = StateMachine::new(&AppConfig::new("/tmp/slay3r/transaction_workflow"));
+        let logic = StateMachine::new(&AppConfig::new(cache_path));
         let request = mock_init(&genesis);
 
         // create the app

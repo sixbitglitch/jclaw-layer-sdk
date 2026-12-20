@@ -354,9 +354,17 @@ impl StateTree {
     }
 
     /// Number of keys in the tree.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn key_count(&self) -> usize {
         self.keys.len()
+    }
+
+    /// Every `(key, leaf hash)` in ascending key order — what
+    /// [`StateTree::from_sorted_entries`] takes to build an identical tree.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&[u8], &Hash)> {
+        self.keys
+            .iter()
+            .map(|key| key.as_ref())
+            .zip(self.levels[0].iter())
     }
 
     /// The current state root.
