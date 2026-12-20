@@ -806,9 +806,32 @@ fn main() {
             )
         }
     };
+    // Stdout logging is synchronous by default: every log line is a write
+    // on the thread that logged it, consensus threads included, and a slow
+    // reader of the pipe slows the node. `JC_LOG_NONBLOCKING_STDOUT=1`
+    // moves the writes to a logging thread (no lines are dropped; the
+    // queue applies back-pressure when full). It is opt-in because lines
+    // still queued when the process calls `exit` are not written.
+    let nonblocking_stdout = std::env::var("JC_LOG_NONBLOCKING_STDOUT")
+        .map(|value| matches!(value.trim(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let (stdout_writer, _stdout_guard) = if nonblocking_stdout {
+        let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+            .lossy(false)
+            .finish(std::io::stdout());
+        (
+            tracing_subscriber::fmt::writer::BoxMakeWriter::new(writer),
+            Some(guard),
+        )
+    } else {
+        (
+            tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stdout),
+            None,
+        )
+    };
     tracing_subscriber::registry()
         .with(filter)
-        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stdout))
+        .with(tracing_subscriber::fmt::layer().with_writer(stdout_writer))
         .with(file_layer)
         .init();
 
@@ -2146,6 +2169,66 @@ let participants = match commonware_utils::ordered::Set::try_from(participant_ke
         let cascade_tx = cascade_tx;
         let mut reply_sender = payload_p2p_sender.clone();
         let mesh_reached = mesh_reached.clone();
+        // Serving peers' fetch requests (disk reads and up to
+        // BACKFILL_BATCH_SIZE sends per request) runs on its own task, so a
+        // burst of requests from a lagging peer cannot delay this node's
+        // receipt of proposals on the same channel. The queue is bounded:
+        // when it is full the request is dropped and the requester asks
+        // again on its own re-ask timer.
+        enum ServeRequest {
+            Digest([u8; 32]),
+            HeightRange { start: u64, count: u64 },
+        }
+        const SERVE_QUEUE_CAPACITY: usize = 256;
+        let (serve_tx, mut serve_rx) = tokio::sync::mpsc::channel(SERVE_QUEUE_CAPACITY);
+        {
+            let node = node.clone();
+            tokio::spawn(async move {
+                while let Some((requester, request)) = serve_rx.recv().await {
+                    match request {
+                        ServeRequest::Digest(digest) => {
+                            if let Some(p) = node.lookup_payload(&digest).await {
+                                let mut msg = vec![PAYLOAD_MSG_PUSH];
+                                msg.extend_from_slice(&p.to_bytes());
+                                if let Err(e) = P2pSender::send(
+                                    &mut reply_sender,
+                                    Recipients::One(requester),
+                                    bytes::Bytes::from(msg),
+                                    true,
+                                ).await {
+                                    tracing::warn!(error = ?e, "Payload fetch: reply send failed");
+                                }
+                            }
+                        }
+                        ServeRequest::HeightRange { start, count } => {
+                            for h in start..start.saturating_add(count) {
+                                let Some(p) = node.payload_by_height(h).await else {
+                                    continue;
+                                };
+                                let mut msg = vec![PAYLOAD_MSG_PUSH];
+                                msg.extend_from_slice(&p.to_bytes());
+                                if let Err(e) = P2pSender::send(
+                                    &mut reply_sender,
+                                    Recipients::One(requester.clone()),
+                                    bytes::Bytes::from(msg),
+                                    true,
+                                ).await {
+                                    tracing::warn!(error = ?e, "Payload backfill: reply send failed");
+                                    // Do NOT abandon the rest of the batch: one
+                                    // failed push (slow peer mailbox) used to
+                                    // break the whole serve loop, stalling the
+                                    // requester's catch-up until every mark
+                                    // expired and re-flooded. The peer's
+                                    // mailbox recovers on its own; keep serving.
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                tracing::info!("Payload serve task exited");
+            });
+        }
         tokio::spawn(async move {
             // RC17 blocked-peer observability: name the peer on every
             // drop/reject, throttled — far-tip push floods reject once per
@@ -2176,16 +2259,16 @@ let participants = match commonware_utils::ordered::Set::try_from(participant_ke
                                 tracing::warn!(peer = %peer_prefix, "Payload fetch: malformed request");
                                 continue;
                             };
-                            if let Some(p) = node.lookup_payload(&digest).await {
-                                let mut msg = vec![PAYLOAD_MSG_PUSH];
-                                msg.extend_from_slice(&p.to_bytes());
-                                if let Err(e) = P2pSender::send(
-                                    &mut reply_sender,
-                                    Recipients::One(sender_pk),
-                                    bytes::Bytes::from(msg),
-                                    true,
-                                ).await {
-                                    tracing::warn!(error = ?e, "Payload fetch: reply send failed");
+                            if serve_tx
+                                .try_send((sender_pk, ServeRequest::Digest(digest)))
+                                .is_err()
+                            {
+                                if let Some(suppressed) = drops.should_log("serve queue full") {
+                                    tracing::warn!(
+                                        peer = %peer_prefix,
+                                        suppressed,
+                                        "Payload fetch: serve queue full, request dropped"
+                                    );
                                 }
                             }
                             continue;
@@ -2202,26 +2285,16 @@ let participants = match commonware_utils::ordered::Set::try_from(participant_ke
                             let count = u16::from_be_bytes(payload_bytes[8..10].try_into().unwrap())
                                 as u64;
                             let count = count.min(slay3rd::node::BACKFILL_BATCH_SIZE);
-                            for h in start..start + count {
-                                let Some(p) = node.payload_by_height(h).await else {
-                                    continue;
-                                };
-                                let mut msg = vec![PAYLOAD_MSG_PUSH];
-                                msg.extend_from_slice(&p.to_bytes());
-                                if let Err(e) = P2pSender::send(
-                                    &mut reply_sender,
-                                    Recipients::One(sender_pk.clone()),
-                                    bytes::Bytes::from(msg),
-                                    true,
-                                ).await {
-                                    tracing::warn!(error = ?e, "Payload backfill: reply send failed");
-                                    // Do NOT abandon the rest of the batch: one
-                                    // failed push (slow peer mailbox) used to
-                                    // break the whole serve loop, stalling the
-                                    // requester's catch-up until every mark
-                                    // expired and re-flooded. The peer's
-                                    // mailbox recovers on its own; keep serving.
-                                    continue;
+                            if serve_tx
+                                .try_send((sender_pk, ServeRequest::HeightRange { start, count }))
+                                .is_err()
+                            {
+                                if let Some(suppressed) = drops.should_log("serve queue full") {
+                                    tracing::warn!(
+                                        peer = %peer_prefix,
+                                        suppressed,
+                                        "Payload backfill: serve queue full, request dropped"
+                                    );
                                 }
                             }
                             continue;
