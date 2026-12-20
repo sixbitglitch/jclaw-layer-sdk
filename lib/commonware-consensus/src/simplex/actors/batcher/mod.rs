@@ -170,7 +170,7 @@ mod tests {
 
             // Create voter mailbox for batcher to send to
             let (voter_sender, mut voter_receiver) =
-                mpsc::channel::<voter::Message<S, Sha256Digest>>(1024);
+                mpsc::unbounded_channel::<voter::Message<S, Sha256Digest>>();
             let voter_mailbox = voter::Mailbox::new(voter_sender);
 
             let (_vote_sender, vote_receiver) =
@@ -279,6 +279,144 @@ mod tests {
         certificate_forwarding_from_network(secp256r1::fixture);
     }
 
+    /// Regression (g1 freezes): the voter waits for the batcher's answer to
+    /// `update` inside its main loop, and does not read its own mailbox
+    /// while it waits. If forwarding a certificate to the voter could block
+    /// the batcher on a full voter mailbox, the batcher could never answer,
+    /// and the voter, batcher and resolver would all stop at once. Here the
+    /// voter mailbox is never drained while certificates arrive; the batcher
+    /// must still answer `update`.
+    fn update_is_answered_while_voter_mailbox_is_not_drained<S, F>(mut fixture: F)
+    where
+        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
+    {
+        let participant_count = 5;
+        let quorum_size = quorum(participant_count) as usize;
+        let namespace = b"batcher_voter_mailbox_not_drained".to_vec();
+        let epoch = Epoch::new(333);
+        let executor = deterministic::Runner::timed(Duration::from_secs(30));
+        executor.start(|mut context| async move {
+            let (network, oracle) = Network::new(
+                context.with_label("network"),
+                NConfig {
+                    max_size: 1024 * 1024,
+                    disconnect_on_block: true,
+                    tracked_peer_sets: None,
+                },
+            );
+            network.start();
+
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = fixture(&mut context, &namespace, participant_count);
+
+            let reporter_cfg = mocks::reporter::Config {
+                participants: schemes[0].participants().clone(),
+                scheme: schemes[0].clone(),
+                elector: <RoundRobin>::default(),
+            };
+            let reporter =
+                mocks::reporter::Reporter::new(context.with_label("reporter"), reporter_cfg);
+
+            let me = participants[0].clone();
+            let batcher_cfg = Config {
+                scheme: schemes[0].clone(),
+                blocker: oracle.control(me.clone()),
+                reporter: reporter.clone(),
+                strategy: Sequential,
+                activity_timeout: ViewDelta::new(10),
+                skip_timeout: ViewDelta::new(5),
+                epoch,
+                mailbox_size: 128,
+            };
+            let (batcher, mut batcher_mailbox) = Actor::new(context.clone(), batcher_cfg);
+
+            // The voter side: a mailbox nobody reads during the test.
+            let (voter_mailbox, _voter_receiver) = test_voter_mailbox::<S>();
+
+            let (_vote_sender, vote_receiver) =
+                oracle.control(me.clone()).register(0, TEST_QUOTA).await.unwrap();
+            let (_certificate_sender, certificate_receiver) =
+                oracle.control(me.clone()).register(1, TEST_QUOTA).await.unwrap();
+
+            let injector_public_key = PrivateKey::from_seed(1_000_000).public_key();
+            let (mut injector_sender, _injector_receiver) = oracle
+                .control(injector_public_key.clone())
+                .register(1, TEST_QUOTA)
+                .await
+                .unwrap();
+            oracle
+                .add_link(
+                    injector_public_key.clone(),
+                    me.clone(),
+                    Link {
+                        latency: Duration::from_millis(1),
+                        jitter: Duration::from_millis(0),
+                        success_rate: 1.0,
+                    },
+                )
+                .await
+                .unwrap();
+
+            batcher.start(voter_mailbox, vote_receiver, certificate_receiver);
+            let first_view = View::new(1);
+            assert!(batcher_mailbox
+                .update(first_view, Participant::new(0), View::zero())
+                .await
+                .is_none());
+
+            // More certificates than a one-slot voter mailbox holds.
+            let round = Round::new(epoch, first_view);
+            let proposal = Proposal::new(round, View::zero(), Sha256::hash(b"payload"));
+            let certificates: Vec<Certificate<S, Sha256Digest>> = vec![
+                Certificate::Notarization(build_notarization(&schemes, &proposal, quorum_size)),
+                Certificate::Nullification(build_nullification(&schemes, round, quorum_size)),
+                Certificate::Finalization(build_finalization(&schemes, &proposal, quorum_size)),
+            ];
+            for certificate in certificates {
+                injector_sender
+                    .send(Recipients::One(me.clone()), certificate.encode(), true)
+                    .await
+                    .unwrap();
+            }
+            context.sleep(Duration::from_millis(100)).await;
+
+            // The voter's next step: tell the batcher about the next view and
+            // wait for its answer.
+            let answered = select! {
+                _ = batcher_mailbox.update(View::new(2), Participant::new(1), View::zero()) => { true },
+                _ = context.sleep(Duration::from_secs(5)) => { false },
+            };
+            assert!(
+                answered,
+                "batcher did not answer update while the voter mailbox was full: voter/batcher deadlock"
+            );
+        });
+    }
+
+    #[test_traced]
+    fn test_update_is_answered_while_voter_mailbox_is_not_drained() {
+        update_is_answered_while_voter_mailbox_is_not_drained(
+            bls12381_threshold_std::fixture::<MinSig, _>,
+        );
+        update_is_answered_while_voter_mailbox_is_not_drained(ed25519::fixture);
+    }
+
+    /// A voter mailbox for batcher tests, with the receiver the test may read.
+    fn test_voter_mailbox<S: Scheme<Sha256Digest>>() -> (
+        voter::Mailbox<S, Sha256Digest>,
+        mpsc::UnboundedReceiver<voter::Message<S, Sha256Digest>>,
+    ) {
+        // Before the patch this was a one-slot bounded channel, and the test
+        // failed: the batcher blocked forwarding the second certificate and
+        // never answered `update`.
+        let (sender, receiver) = mpsc::unbounded_channel::<voter::Message<S, Sha256Digest>>();
+        (voter::Mailbox::new(sender), receiver)
+    }
+
     /// Regression: an old notarization for view `V` is still forwarded to voter even
     /// after a nullification for `V` has been observed and current view moved to `V+1`.
     fn old_notarization_after_nullification_is_forwarded<S, F>(mut fixture: F)
@@ -335,7 +473,7 @@ mod tests {
 
             // Create voter mailbox for batcher to send to.
             let (voter_sender, mut voter_receiver) =
-                mpsc::channel::<voter::Message<S, Sha256Digest>>(1024);
+                mpsc::unbounded_channel::<voter::Message<S, Sha256Digest>>();
             let voter_mailbox = voter::Mailbox::new(voter_sender);
 
             let (_vote_sender, vote_receiver) =
@@ -493,7 +631,7 @@ mod tests {
 
             // Create voter mailbox for batcher to send to
             let (voter_sender, mut voter_receiver) =
-                mpsc::channel::<voter::Message<S, Sha256Digest>>(1024);
+                mpsc::unbounded_channel::<voter::Message<S, Sha256Digest>>();
             let voter_mailbox = voter::Mailbox::new(voter_sender);
 
             let (_vote_sender, vote_receiver) =
@@ -641,7 +779,7 @@ mod tests {
 
             // Create voter mailbox for batcher to send to
             let (voter_sender, mut voter_receiver) =
-                mpsc::channel::<voter::Message<S, Sha256Digest>>(1024);
+                mpsc::unbounded_channel::<voter::Message<S, Sha256Digest>>();
             let voter_mailbox = voter::Mailbox::new(voter_sender);
 
             let (_vote_sender, vote_receiver) =
@@ -834,7 +972,7 @@ mod tests {
 
             // Create voter mailbox for batcher to send to
             let (voter_sender, mut voter_receiver) =
-                mpsc::channel::<voter::Message<S, Sha256Digest>>(1024);
+                mpsc::unbounded_channel::<voter::Message<S, Sha256Digest>>();
             let voter_mailbox = voter::Mailbox::new(voter_sender);
 
             let (_vote_sender, vote_receiver) =
@@ -1046,7 +1184,7 @@ mod tests {
 
             // Create voter mailbox for batcher to send to
             let (voter_sender, mut voter_receiver) =
-                mpsc::channel::<voter::Message<S, Sha256Digest>>(1024);
+                mpsc::unbounded_channel::<voter::Message<S, Sha256Digest>>();
             let voter_mailbox = voter::Mailbox::new(voter_sender);
 
             let (_vote_sender, vote_receiver) =
@@ -1175,7 +1313,7 @@ mod tests {
 
             // Create voter mailbox for batcher to send to
             let (voter_sender, mut voter_receiver) =
-                mpsc::channel::<voter::Message<S, Sha256Digest>>(1024);
+                mpsc::unbounded_channel::<voter::Message<S, Sha256Digest>>();
             let voter_mailbox = voter::Mailbox::new(voter_sender);
 
             let (_vote_sender, vote_receiver) =
@@ -1306,7 +1444,7 @@ mod tests {
 
             // Create voter mailbox for batcher to send to
             let (voter_sender, _voter_receiver) =
-                mpsc::channel::<voter::Message<S, Sha256Digest>>(1024);
+                mpsc::unbounded_channel::<voter::Message<S, Sha256Digest>>();
             let voter_mailbox = voter::Mailbox::new(voter_sender);
 
             let (_vote_sender, vote_receiver) =
@@ -1463,7 +1601,7 @@ mod tests {
             let (batcher, mut batcher_mailbox) = Actor::new(context.clone(), batcher_cfg);
 
             let (voter_sender, _voter_receiver) =
-                mpsc::channel::<voter::Message<S, Sha256Digest>>(1024);
+                mpsc::unbounded_channel::<voter::Message<S, Sha256Digest>>();
             let voter_mailbox = voter::Mailbox::new(voter_sender);
 
             let (_vote_sender, vote_receiver) = oracle
@@ -1589,7 +1727,7 @@ mod tests {
             let (batcher, mut batcher_mailbox) = Actor::new(context.clone(), batcher_cfg);
 
             let (voter_sender, _voter_receiver) =
-                mpsc::channel::<voter::Message<S, Sha256Digest>>(1024);
+                mpsc::unbounded_channel::<voter::Message<S, Sha256Digest>>();
             let voter_mailbox = voter::Mailbox::new(voter_sender);
 
             let (_vote_sender, vote_receiver) = oracle
@@ -1723,7 +1861,7 @@ mod tests {
             let (batcher, mut batcher_mailbox) = Actor::new(context.clone(), batcher_cfg);
 
             let (voter_sender, mut voter_receiver) =
-                mpsc::channel::<voter::Message<S, Sha256Digest>>(1024);
+                mpsc::unbounded_channel::<voter::Message<S, Sha256Digest>>();
             let voter_mailbox = voter::Mailbox::new(voter_sender);
 
             let (_vote_sender, vote_receiver) = oracle
@@ -1860,7 +1998,7 @@ mod tests {
 
             // Create voter mailbox for batcher to send to
             let (voter_sender, mut voter_receiver) =
-                mpsc::channel::<voter::Message<S, Sha256Digest>>(1024);
+                mpsc::unbounded_channel::<voter::Message<S, Sha256Digest>>();
             let voter_mailbox = voter::Mailbox::new(voter_sender);
 
             let (_vote_sender, vote_receiver) = oracle
@@ -2071,7 +2209,7 @@ mod tests {
 
             // Create voter mailbox for batcher to send to
             let (voter_sender, mut voter_receiver) =
-                mpsc::channel::<voter::Message<S, Sha256Digest>>(1024);
+                mpsc::unbounded_channel::<voter::Message<S, Sha256Digest>>();
             let voter_mailbox = voter::Mailbox::new(voter_sender);
 
             let (_vote_sender, vote_receiver) = oracle
@@ -2290,7 +2428,7 @@ mod tests {
             let (batcher, mut batcher_mailbox) = Actor::new(context.clone(), batcher_cfg);
 
             let (voter_sender, _voter_receiver) =
-                mpsc::channel::<voter::Message<S, Sha256Digest>>(1024);
+                mpsc::unbounded_channel::<voter::Message<S, Sha256Digest>>();
             let voter_mailbox = voter::Mailbox::new(voter_sender);
 
             let (_vote_sender, vote_receiver) = oracle
@@ -2507,7 +2645,7 @@ mod tests {
             let (batcher, mut batcher_mailbox) = Actor::new(context.clone(), batcher_cfg);
 
             let (voter_sender, _voter_receiver) =
-                mpsc::channel::<voter::Message<S, Sha256Digest>>(1024);
+                mpsc::unbounded_channel::<voter::Message<S, Sha256Digest>>();
             let voter_mailbox = voter::Mailbox::new(voter_sender);
 
             let (_vote_sender, vote_receiver) = oracle

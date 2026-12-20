@@ -36,6 +36,9 @@ pub struct Config<
 
     pub partition: String,
     pub epoch: Epoch,
+    /// Unused since the voter mailbox became unbounded (see `Mailbox`);
+    /// kept so engine configuration is unchanged.
+    #[allow(dead_code)]
     pub mailbox_size: usize,
     pub leader_timeout: Duration,
     pub certification_timeout: Duration,
