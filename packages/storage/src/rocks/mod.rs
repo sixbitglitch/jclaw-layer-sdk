@@ -27,8 +27,32 @@ pub struct RockStore {
 
 const DEFAULT_CHANGES_RETRY_MS: u64 = 200;
 
-// TODO: tune dynamically
-const NUM_CPUS: i32 = 8;
+/// Background threads RocksDB may use for flushes and compactions when
+/// the host's core count cannot be read.
+const FALLBACK_BACKGROUND_THREADS: i32 = 2;
+/// The most background threads taken from the host (the value this was
+/// fixed at before it was read from the host).
+const MAX_BACKGROUND_THREADS: i32 = 8;
+
+/// A positive integer from the environment, if set and valid.
+fn positive_from_environment(name: &str) -> Option<usize> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+}
+
+/// Background thread count: `JC_ROCKSDB_THREADS` if set, otherwise the
+/// host's available cores, at least 2 and at most 8.
+fn background_thread_count() -> i32 {
+    if let Some(configured) = positive_from_environment("JC_ROCKSDB_THREADS") {
+        return configured.min(64) as i32;
+    }
+    std::thread::available_parallelism()
+        .map(|cores| cores.get() as i32)
+        .unwrap_or(FALLBACK_BACKGROUND_THREADS)
+        .clamp(FALLBACK_BACKGROUND_THREADS, MAX_BACKGROUND_THREADS)
+}
 
 // Underscore means it is not appended to the hasher,
 // Everything should be namespaced and thus avoid collision
@@ -56,7 +80,18 @@ impl RockStore {
         opts.create_missing_column_families(true);
         opts.set_atomic_flush(true);
 
-        opts.increase_parallelism(NUM_CPUS);
+        opts.increase_parallelism(background_thread_count());
+        // Optional memory knobs for small hosts; RocksDB's own defaults
+        // apply when they are not set.
+        if let Some(megabytes) = positive_from_environment("JC_ROCKSDB_WRITE_BUFFER_MB") {
+            opts.set_write_buffer_size(megabytes * 1024 * 1024);
+        }
+        if let Some(megabytes) = positive_from_environment("JC_ROCKSDB_TOTAL_WRITE_BUFFER_MB") {
+            opts.set_db_write_buffer_size(megabytes * 1024 * 1024);
+        }
+        if let Some(open_files) = positive_from_environment("JC_ROCKSDB_MAX_OPEN_FILES") {
+            opts.set_max_open_files(open_files.min(i32::MAX as usize) as i32);
+        }
         opts.set_allow_mmap_writes(true);
         opts.set_allow_mmap_reads(true);
 

@@ -76,6 +76,21 @@ pub struct PayloadStore {
     /// Persisted to `PRUNE_WATERMARK` so a reopen doesn't resurrect
     /// pruned records whose bytes still sit in a live boundary segment.
     pruned_below: u64,
+    /// The watermark value last written to disk (it trails `pruned_below`
+    /// by up to `WATERMARK_STRIDE` heights between writes).
+    persisted_watermark: u64,
+    /// height -> every indexed digest at that height, so pruning removes
+    /// stale records without walking the whole index.
+    digests_at_height: BTreeMap<u64, Vec<[u8; 32]>>,
+}
+
+/// How far the in-memory prune watermark may run ahead of the one on disk.
+const WATERMARK_STRIDE: u64 = 256;
+
+impl Drop for PayloadStore {
+    fn drop(&mut self) {
+        self.persist_watermark();
+    }
 }
 
 impl PayloadStore {
@@ -89,6 +104,8 @@ impl PayloadStore {
             cur_seq: 0,
             cur_len: 0,
             pruned_below: 0,
+            persisted_watermark: 0,
+            digests_at_height: BTreeMap::new(),
         }
     }
 
@@ -106,12 +123,15 @@ impl PayloadStore {
             cur_seq: 0,
             cur_len: 0,
             pruned_below: 0,
+            persisted_watermark: 0,
+            digests_at_height: BTreeMap::new(),
         };
         if let Some(wm) = store.watermark_path() {
             if wm.exists() {
                 let bytes = std::fs::read(&wm)?;
                 if bytes.len() == 8 {
                     store.pruned_below = u64::from_le_bytes(bytes.try_into().unwrap());
+                    store.persisted_watermark = store.pruned_below;
                 }
             }
         }
@@ -181,6 +201,7 @@ impl PayloadStore {
                 if height >= self.pruned_below {
                     if let std::collections::btree_map::Entry::Vacant(slot) = self.index.entry(digest) {
                         slot.insert(Entry { height, seq, offset: pos });
+                        self.digests_at_height.entry(height).or_default().push(digest);
                         self.by_height.entry(height).or_insert(digest);
                     }
                 }
@@ -225,8 +246,9 @@ impl PayloadStore {
             }
             let bytes = std::fs::read(&path)?;
             if let Ok(payload) = BlockPayload::from_bytes(&bytes) {
-                if payload.digest() == digest {
-                    self.append_record(&payload)?;
+                let (encoded, encoded_digest) = payload.to_bytes_and_digest();
+                if encoded_digest == digest {
+                    self.append_record(&payload, &encoded, digest)?;
                     self.by_height.entry(height).or_insert(digest);
                 }
             }
@@ -236,15 +258,18 @@ impl PayloadStore {
     }
 
     /// Append one framed record, rolling the segment if needed.
-    fn append_record(&mut self, payload: &BlockPayload) -> std::io::Result<()> {
-        let bytes = payload.to_bytes();
+    fn append_record(
+        &mut self,
+        payload: &BlockPayload,
+        bytes: &[u8],
+        digest: [u8; 32],
+    ) -> std::io::Result<()> {
         let record_len = RECORD_HEADER_LEN + bytes.len() as u64;
         if self.cur_len > 0 && self.cur_len + record_len > SEGMENT_TARGET_SIZE {
             self.cur_seq += 1;
             self.cur_len = 0;
         }
         let Some(path) = self.seg_path(self.cur_seq) else { return Ok(()) };
-        let digest = payload.digest();
         let mut crc_input = Vec::with_capacity(8 + 32 + bytes.len());
         crc_input.extend_from_slice(&payload.height.to_le_bytes());
         crc_input.extend_from_slice(&digest);
@@ -260,10 +285,11 @@ impl PayloadStore {
         header.extend_from_slice(&payload.height.to_le_bytes());
         header.extend_from_slice(&digest);
         f.write_all(&header)?;
-        f.write_all(&bytes)?;
+        f.write_all(bytes)?;
         drop(f);
 
         self.index.insert(digest, Entry { height: payload.height, seq: self.cur_seq, offset });
+        self.digests_at_height.entry(payload.height).or_default().push(digest);
         self.cur_len += record_len;
         let max = self.seg_max_height.entry(self.cur_seq).or_insert(0);
         if payload.height > *max {
@@ -338,11 +364,27 @@ impl PayloadStore {
         self.put_with(payload, true)
     }
 
+    /// [Self::put_executed] for a caller that already holds the payload's
+    /// serialization and digest (`BlockPayload::to_bytes_and_digest`), so
+    /// the payload is not serialized and hashed again here.
+    pub fn put_executed_encoded(
+        &mut self,
+        payload: &BlockPayload,
+        encoded: &[u8],
+        digest: [u8; 32],
+    ) -> std::io::Result<()> {
+        if !self.index.contains_key(&digest) && self.dir.is_some() {
+            self.append_record(payload, encoded, digest)?;
+        }
+        self.by_height.insert(payload.height, digest);
+        Ok(())
+    }
+
     fn put_with(&mut self, payload: &BlockPayload, canonical: bool) -> std::io::Result<()> {
-        let digest = payload.digest();
+        let (encoded, digest) = payload.to_bytes_and_digest();
         if !self.index.contains_key(&digest) {
             if self.dir.is_some() {
-                self.append_record(payload)?;
+                self.append_record(payload, &encoded, digest)?;
             }
         }
         if canonical {
@@ -358,34 +400,39 @@ impl PayloadStore {
     /// horizon. Records in a boundary segment that straddles the horizon
     /// are dropped from the index but their bytes are reclaimed only when
     /// the whole segment ages out — bounded dead weight of one segment.
+    ///
+    /// This runs after every executed block, so it only touches what it
+    /// removes: the stale digests come from a height index instead of a walk
+    /// over every stored record, and the watermark file is rewritten every
+    /// `WATERMARK_STRIDE` heights (and before any segment is deleted) rather
+    /// than every block. A watermark that lags only means a restart indexes
+    /// up to that many already-executed records again; the next prune drops
+    /// them.
     pub fn prune_below(&mut self, height: u64) {
         if height > self.pruned_below {
             self.pruned_below = height;
-            // Persist the watermark before deleting anything so a crash
-            // can never resurrect pruned records from boundary segments.
-            if let Some(wm) = self.watermark_path() {
-                let tmp = wm.with_extension("tmp");
-                if std::fs::write(&tmp, height.to_le_bytes()).is_ok() {
-                    let _ = std::fs::rename(&tmp, &wm);
-                }
+        }
+        let kept_digests = self.digests_at_height.split_off(&height);
+        let stale = std::mem::replace(&mut self.digests_at_height, kept_digests);
+        for digests in stale.into_values() {
+            for digest in digests {
+                self.index.remove(&digest);
             }
         }
-        let stale: Vec<([u8; 32], u64)> = self
-            .index
-            .iter()
-            .filter(|(_, e)| e.height < height)
-            .map(|(d, e)| (*d, e.height))
-            .collect();
-        for (digest, h) in stale {
-            self.index.remove(&digest);
-            self.by_height.remove(&h);
-        }
+        let kept_heights = self.by_height.split_off(&height);
+        self.by_height = kept_heights;
+
         let dead: Vec<u64> = self
             .seg_max_height
             .iter()
-            .filter(|(_, max)| **max < height)
+            .filter(|(seq, max)| **max < height && **seq != self.cur_seq)
             .map(|(seq, _)| *seq)
             .collect();
+        if !dead.is_empty()
+            || self.pruned_below >= self.persisted_watermark.saturating_add(WATERMARK_STRIDE)
+        {
+            self.persist_watermark();
+        }
         for seq in dead {
             // Never delete the segment we're still appending to.
             if seq == self.cur_seq {
@@ -395,6 +442,23 @@ impl PayloadStore {
                 let _ = std::fs::remove_file(path);
             }
             self.seg_max_height.remove(&seq);
+        }
+    }
+
+    /// Write the prune watermark to disk (temp file, then rename).
+    fn persist_watermark(&mut self) {
+        if self.persisted_watermark == self.pruned_below {
+            return;
+        }
+        if let Some(watermark_path) = self.watermark_path() {
+            let temporary_path = watermark_path.with_extension("tmp");
+            if std::fs::write(&temporary_path, self.pruned_below.to_le_bytes()).is_ok()
+                && std::fs::rename(&temporary_path, &watermark_path).is_ok()
+            {
+                self.persisted_watermark = self.pruned_below;
+            }
+        } else {
+            self.persisted_watermark = self.pruned_below;
         }
     }
 
@@ -513,8 +577,42 @@ mod tests {
         s.prune_below(5);
         assert!(!s.contains(&a.digest()));
         assert!(s.contains(&b.digest()));
+        // A clean close writes the watermark, so a reopen does not index
+        // the pruned record again.
+        drop(s);
         let s2 = PayloadStore::open(&dir).unwrap();
         assert!(!s2.contains(&a.digest()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The watermark on disk may trail the in-memory one by up to
+    /// `WATERMARK_STRIDE` heights. After a crash inside that window the
+    /// records between the two are indexed again on reopen (they are valid,
+    /// already-executed payloads) and the next prune drops them; once the
+    /// stride is crossed the watermark is on disk without a clean close.
+    #[test]
+    fn lagging_watermark_only_reindexes_what_the_next_prune_drops() {
+        let dir = temp_dir("prune-lag");
+        let mut s = PayloadStore::open(&dir).unwrap();
+        let (a, b) = (payload(1), payload(5));
+        s.put(&a).unwrap();
+        s.put(&b).unwrap();
+        s.prune_below(5);
+        assert!(!s.contains(&a.digest()));
+        // Crash: the store is never closed, so nothing more is written.
+        std::mem::forget(s);
+        let mut reopened = PayloadStore::open(&dir).unwrap();
+        assert!(reopened.contains(&a.digest()));
+        reopened.prune_below(5);
+        assert!(!reopened.contains(&a.digest()));
+        assert!(reopened.contains(&b.digest()));
+        assert!(!reopened.contains_height(1));
+        // Crossing the stride persists the watermark immediately.
+        reopened.prune_below(5 + WATERMARK_STRIDE);
+        std::mem::forget(reopened);
+        let after_stride = PayloadStore::open(&dir).unwrap();
+        assert!(!after_stride.contains(&a.digest()));
+        assert!(!after_stride.contains(&b.digest()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

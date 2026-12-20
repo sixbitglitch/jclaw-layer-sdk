@@ -238,6 +238,23 @@ impl Mempool {
     }
 
     /// All pending txs in FIFO order (for post-block recheck).
+    /// The pending transactions whose recorded sender is in `senders`, plus
+    /// every transaction submitted without sender metadata (their sender is
+    /// unknown, so they can never be ruled out).
+    pub fn snapshot_for_senders(
+        &self,
+        senders: &std::collections::HashSet<String>,
+    ) -> Vec<(TxHash, Bytes)> {
+        self.order
+            .values()
+            .filter(|(hash, _)| match self.meta.get(hash) {
+                Some(meta) => senders.contains(&meta.sender),
+                None => true,
+            })
+            .cloned()
+            .collect()
+    }
+
     pub fn snapshot(&self) -> Vec<(TxHash, Bytes)> {
         self.order.values().cloned().collect()
     }

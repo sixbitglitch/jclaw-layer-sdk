@@ -99,7 +99,16 @@ impl VmCache {
         let cache_options = CacheOptions::new(
             cache_dir,
             capabilities(),
-            Size::mebi(DEFAULT_CACHE_MB),
+            // The in-memory module cache only decides how many compiled
+            // modules stay in RAM; modules that do not fit are loaded from
+            // the on-disk cache. `JC_WASM_CACHE_MB` sizes it for the host.
+            Size::mebi(
+                std::env::var("JC_WASM_CACHE_MB")
+                    .ok()
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .filter(|megabytes| *megabytes > 0)
+                    .unwrap_or(DEFAULT_CACHE_MB),
+            ),
             Size::mebi(DEFAULT_INSTANCE_MB),
         );
         let cache = unsafe { Cache::new(cache_options).unwrap() };

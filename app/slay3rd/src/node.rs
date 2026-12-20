@@ -80,6 +80,71 @@ const BACKFILL_MAX_SPAN: u64 = 540_000;
 /// rc5: 1_024/tick (~4k reply messages/s) helped saturate the peers'
 /// single-threaded serve loop — cut to 128 (still ~4 requests/s).
 const BACKFILL_TICK_BUDGET: u64 = 128;
+
+/// Default byte budget for payloads buffered pending execution (sum of
+/// their transaction bytes). The count cap alone allows
+/// `MAX_PENDING_PAYLOADS_TOTAL` payloads of up to `MAX_BLOCK_TX_BYTES`
+/// each. Override with `JC_PENDING_PAYLOAD_BYTES`.
+const DEFAULT_PENDING_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
+
+/// Every this many heights the whole mempool is rechecked; in between,
+/// only transactions from senders the executed blocks touched (and
+/// transactions whose sender is unknown) are. The full pass catches what a
+/// sender filter cannot see: timeouts, and effects one account's
+/// transaction has on another's.
+const FULL_MEMPOOL_RECHECK_INTERVAL: u64 = 16;
+
+/// Sidecar pruning runs once the floor is this far behind its target (or
+/// 1/16 of the retention window, if that is smaller), instead of taking the
+/// app write lock and committing after every block.
+const MAX_PRUNE_STRIDE: u64 = 64;
+
+/// A positive integer from the environment, if set and valid.
+fn positive_from_environment(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+}
+
+fn pending_payload_byte_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        positive_from_environment("JC_PENDING_PAYLOAD_BYTES")
+            .map_or(DEFAULT_PENDING_PAYLOAD_BYTES, |bytes| bytes as usize)
+    })
+}
+
+/// How long verify()/propose() wait for a certified parent's finalization
+/// before executing it speculatively (`JC_STAGE_GRACE_MS`, default 0: no
+/// wait, the behaviour before this knob existed). A parent that finalizes
+/// within the wait is executed once, by its finalization, and never staged.
+fn stage_grace() -> Duration {
+    static GRACE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *GRACE.get_or_init(|| {
+        let milliseconds = positive_from_environment("JC_STAGE_GRACE_MS").unwrap_or(0);
+        // Never wait away the whole verify window.
+        Duration::from_millis(milliseconds.min(VERIFY_WAIT_MAX.as_millis() as u64 / 2))
+    })
+}
+
+/// Total transaction bytes a payload carries.
+fn payload_transaction_bytes(payload: &BlockPayload) -> usize {
+    payload.txs.iter().map(|transaction| transaction.len()).sum()
+}
+
+/// Run CPU-bound work (block execution) without stalling the other tasks
+/// queued on this worker thread: on a multi-threaded runtime the worker
+/// hands its queue to another thread for the duration. On a
+/// single-threaded runtime (unit tests) the work simply runs in place.
+fn run_blocking<Output>(work: impl FnOnce() -> Output) -> Output {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
+    }
+}
 /// How long a certified-digest fetch waits before re-asking a peer — same
 /// philosophy as HEIGHT_REASK_AFTER, for the exact-digest fetch path.
 const DIGEST_REASK_AFTER: Duration = Duration::from_secs(2);
@@ -333,6 +398,13 @@ pub struct LayerNode<T: PersistentStorage + Send + Sync + 'static, P: PublicKey>
     /// while the executed tip is below `height`, so seats that halted at
     /// different heights still share one consensus parent.
     restart_anchor: Option<(u64, [u8; 32])>,
+    /// Woken when something a waiting propose/verify/certify/finalize loop
+    /// is waiting for may have happened: a payload was admitted, or the
+    /// executed tip advanced. The loops still wake every `POLL_INTERVAL`
+    /// on their own, so a missed wake-up costs at most what polling did.
+    progress: Arc<tokio::sync::Notify>,
+    /// Signers of the transactions executed since the last mempool recheck.
+    touched_senders: Arc<std::sync::Mutex<HashSet<String>>>,
     /// Phantom to bind the P type parameter without storing P directly.
     _phantom: std::marker::PhantomData<P>,
 }
@@ -360,6 +432,8 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> Clone for Layer
             fault_inject: self.fault_inject.clone(),
             prune_keep_heights: self.prune_keep_heights,
             restart_anchor: self.restart_anchor,
+            progress: self.progress.clone(),
+            touched_senders: self.touched_senders.clone(),
             _phantom: std::marker::PhantomData,
         }
     }
@@ -413,6 +487,8 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> LayerNode<T, P>
             fault_inject: None,
             prune_keep_heights: None,
             restart_anchor: None,
+            progress: Arc::new(tokio::sync::Notify::new()),
+            touched_senders: Arc::new(std::sync::Mutex::new(HashSet::new())),
             _phantom: std::marker::PhantomData,
         }
     }
@@ -452,6 +528,12 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> LayerNode<T, P>
     pub fn with_pruning(mut self, keep: Option<u64>) -> Self {
         self.prune_keep_heights = keep;
         self
+    }
+
+    /// Wait until something a polling loop cares about may have changed,
+    /// or `POLL_INTERVAL` has passed, whichever is first.
+    async fn wait_for_progress(&self) {
+        let _ = tokio::time::timeout(POLL_INTERVAL, self.progress.notified()).await;
     }
 
     /// Wire the channel used to request missing payloads from peers.
@@ -835,6 +917,39 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> LayerNode<T, P>
         // push spam can never crowd out the links execution needs next,
         // and unsolicited pushes can never grow the map into the solicited
         // reserve (net length unchanged when they evict).
+        // Byte budget: the same window rule as the count cap below, applied
+        // to the bytes held. A payload is admitted over budget only if it
+        // was asked for or lies below the highest buffered height, and then
+        // the furthest-above-tip entries are displaced until it fits.
+        let incoming_bytes = payload_transaction_bytes(&payload);
+        if incoming_bytes > 0 {
+            let budget = pending_payload_byte_budget();
+            let mut held_bytes: usize = pending.values().map(payload_transaction_bytes).sum();
+            if held_bytes + incoming_bytes > budget {
+                let improves = solicited
+                    || pending
+                        .values()
+                        .map(|p| p.height)
+                        .max()
+                        .map_or(true, |m| payload.height < m);
+                if !improves {
+                    return (Err("pending payload byte budget reached"), false);
+                }
+                while held_bytes + incoming_bytes > budget {
+                    let Some(victim) = pending
+                        .iter()
+                        .filter(|(_, p)| p.height > payload.height)
+                        .max_by_key(|(_, p)| p.height)
+                        .map(|(d, _)| *d)
+                    else {
+                        break;
+                    };
+                    if let Some(removed) = pending.remove(&victim) {
+                        held_bytes -= payload_transaction_bytes(&removed);
+                    }
+                }
+            }
+        }
         let len = pending.len();
         if len >= MAX_PENDING_PAYLOADS_TOTAL - PENDING_SOLICITED_RESERVE {
             let improves = solicited
@@ -862,6 +977,8 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> LayerNode<T, P>
             }
         }
         pending.insert(digest, payload);
+        drop(pending);
+        self.progress.notify_waiters();
         (Ok(true), !solicited)
     }
 
@@ -1015,7 +1132,7 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> LayerNode<T, P>
                         self.request_payload(cursor);
                         last_request = Some(Instant::now());
                     }
-                    tokio::time::sleep(POLL_INTERVAL).await;
+                    self.wait_for_progress().await;
                 }
             }
         }
@@ -1046,13 +1163,15 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> LayerNode<T, P>
                 );
                 return None;
             }
-            let d = payload.digest();
+            // Serialized and hashed once here; execution and the payload
+            // store reuse both.
+            let (payload_bytes, d) = payload.to_bytes_and_digest();
             self.pending_payloads.lock().await.remove(&d);
             self.certified_digests
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .mark_resolved(d);
-            result = Some(self.execute_payload(d, payload).await?);
+            result = Some(self.execute_payload(d, payload, payload_bytes).await?);
         }
 
         if let Some((height, _)) = result {
@@ -1062,7 +1181,7 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> LayerNode<T, P>
                 .unwrap_or_else(|e| e.into_inner())
                 .prune_below(height.saturating_sub(DEFAULT_RETAIN_HEIGHTS));
             self.prune_sidecars(height).await;
-            self.recheck_mempool().await;
+            self.recheck_mempool(height).await;
         }
         result
     }
@@ -1081,12 +1200,19 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> LayerNode<T, P>
 
         let Some(keep) = self.prune_keep_heights else { return };
         let target_floor = tip.saturating_sub(keep);
-        self.prune_finality_records(target_floor, MAX_PRUNE_PER_BLOCK).await;
-        let old_floor = {
+        // Pruning is batched: nothing is written until the floor is a
+        // stride behind, so most blocks take no write lock and make no
+        // storage commit here. The cost is at most one stride of extra
+        // sidecars on disk.
+        let stride = (keep / 16).clamp(1, MAX_PRUNE_STRIDE);
+        let (old_floor, old_finality_floor) = {
             let app = self.app.read().await;
-            app.prune_floor()
+            (app.prune_floor(), app.finality_prune_floor())
         };
-        if target_floor <= old_floor {
+        if target_floor >= old_finality_floor.saturating_add(stride) {
+            self.prune_finality_records(target_floor, MAX_PRUNE_PER_BLOCK).await;
+        }
+        if target_floor < old_floor.saturating_add(stride) {
             return;
         }
         let new_floor = old_floor.saturating_add(MAX_PRUNE_PER_BLOCK).min(target_floor);
@@ -1140,8 +1266,26 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> LayerNode<T, P>
     /// Re-run check_tx for every pending tx against the post-block state and
     /// evict the ones that are no longer valid (stale sequence, spent funds).
     /// Node-local policy only — never affects consensus.
-    async fn recheck_mempool(&self) {
-        let snapshot = self.mempool.lock().await.snapshot();
+    ///
+    /// Most blocks only recheck the transactions whose sender had a
+    /// transaction executed since the last recheck (their sequence and
+    /// balance are what changed), plus any whose sender is unknown. Every
+    /// `FULL_MEMPOOL_RECHECK_INTERVAL` heights everything is rechecked.
+    async fn recheck_mempool(&self, height: u64) {
+        let touched: HashSet<String> = std::mem::take(
+            &mut *self
+                .touched_senders
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let snapshot = {
+            let pool = self.mempool.lock().await;
+            if height % FULL_MEMPOOL_RECHECK_INTERVAL == 0 {
+                pool.snapshot()
+            } else {
+                pool.snapshot_for_senders(&touched)
+            }
+        };
         if snapshot.is_empty() {
             return;
         }
@@ -1175,7 +1319,10 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> LayerNode<T, P>
             pending.remove(&digest)
         };
         match payload {
-            Some(p) => self.execute_payload(digest, p).await.is_some(),
+            Some(p) => {
+                let payload_bytes = p.to_bytes();
+                self.execute_payload(digest, p, payload_bytes).await.is_some()
+            }
             None => false,
         }
     }
@@ -1272,7 +1419,7 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> LayerNode<T, P>
             // parent is finalized `execute_payload` commits them instead of
             // executing the block a second time. Nothing reaches storage
             // here — only a Finalization does that.
-            match app.stage_finalize_block(block, parent) {
+            match run_blocking(|| app.stage_finalize_block(block, parent)) {
                 Ok(root) => root,
                 Err(e) => {
                     tracing::warn!(
@@ -1308,7 +1455,15 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> LayerNode<T, P>
     /// Apply one payload on top of the executed tip via App::finalize_block().
     /// DETERMINISM CRITICAL. Holds current_height + last_digest for the whole
     /// commit so readers never observe a new state root with an old tip.
-    async fn execute_payload(&self, digest: [u8; 32], payload: BlockPayload) -> Option<(u64, u64)> {
+    ///
+    /// `payload_bytes` is the payload's serialization (the bytes `digest`
+    /// is the hash of), produced once by the caller.
+    async fn execute_payload(
+        &self,
+        digest: [u8; 32],
+        payload: BlockPayload,
+        payload_bytes: Vec<u8>,
+    ) -> Option<(u64, u64)> {
         let mut h = self.current_height.lock().await;
         let mut last = self.last_digest.lock().await;
         let height = *h + 1;
@@ -1326,7 +1481,18 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> LayerNode<T, P>
         // restart derives the executed tip digest from them, and membership
         // proofs carry them so the light client can recompute the signed
         // digest and extract state_root.
-        let payload_bytes = payload.to_bytes();
+        //
+        // The store gets the same bytes after the commit; a shared buffer
+        // avoids serializing the payload a second time for it.
+        let stored_bytes: Arc<[u8]> = Arc::from(payload_bytes.as_slice());
+        let block_senders: Vec<String> = block
+            .txs
+            .iter()
+            .map(|transaction| {
+                let layer_std::Tx::Signed(signed) = transaction;
+                signed.signer.to_string()
+            })
+            .collect();
         let (result, exec_elapsed) = {
             let exec_start = Instant::now();
             let mut app = self.app.write().await;  // EXCLUSIVE write lock — mutates state
@@ -1334,7 +1500,9 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> LayerNode<T, P>
                 // Commits the staged execution of this exact payload when
                 // there is one and committed state has not moved since it
                 // ran; executes the block normally otherwise.
-                app.finalize_staged_block_with_payload(block, Some(payload_bytes), digest),
+                run_blocking(|| {
+                    app.finalize_staged_block_with_payload(block, Some(payload_bytes), digest)
+                }),
                 exec_start.elapsed(),
             )
         };  // write lock released here
@@ -1344,6 +1512,10 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> LayerNode<T, P>
                 // Commit succeeded: advance the executed tip.
                 *h = height;
                 *last = digest;
+                self.touched_senders
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(block_senders);
 
                 // Drop this block's txs from the local mempool before the tip
                 // locks are released, so the next proposal cannot re-include them.
@@ -1388,9 +1560,16 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> LayerNode<T, P>
                     }
                 }
 
-                if let Err(e) = self.store.lock().unwrap_or_else(|e| e.into_inner()).put_executed(&payload) {
+                if let Err(e) = self
+                    .store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .put_executed_encoded(&payload, &stored_bytes, digest)
+                {
                     tracing::warn!(height, error = %e, "Failed to persist executed payload to payload store");
                 }
+                // Loops waiting on the executed tip can look again now.
+                self.progress.notify_waiters();
 
                 // Structured log: height, app_hash, digest (CONS-04, CONS-05 audit support)
                 // The certificate bytes are set in Block.certificate by the Reporter after
@@ -1505,8 +1684,10 @@ where
                 // descendant then pulls the dead variant into finality.
                 // (The h/last guards dropped above, so re-locking is safe.)
                 let tip = *node.last_digest.lock().await;
-                if let Some(staged) = node.staged_parent(parent, tip).await {
-                    break (staged.height + 1, staged.root, staged.time_nanos, parent);
+                if start.elapsed() >= stage_grace() {
+                    if let Some(staged) = node.staged_parent(parent, tip).await {
+                        break (staged.height + 1, staged.root, staged.time_nanos, parent);
+                    }
                 }
                 if start.elapsed() >= PROPOSE_WAIT_MAX {
                     // rc18 wedge escape: context.parent is certified but
@@ -1541,7 +1722,7 @@ where
                         tip,
                     );
                 }
-                tokio::time::sleep(POLL_INTERVAL).await;
+                node.wait_for_progress().await;
             };
 
             // Peek, don't drain: txs leave the pool only once a block
@@ -1603,8 +1784,8 @@ where
                 }
             }
 
-            let payload_bytes = payload.to_bytes().len();
-            let digest_bytes = Self::compute_digest(&payload);
+            let (encoded_payload, digest_bytes) = payload.to_bytes_and_digest();
+            let payload_bytes = encoded_payload.len();
             tracing::info!(
                 payload_bytes = payload_bytes,
                 "propose: built BlockPayload"
@@ -1701,7 +1882,12 @@ where
                     // post-state (never committed) and validate the
                     // descendant against it — the escape for a certified-
                     // but-unfinalizable dead variant.
-                    if let Some(staged) = node.staged_parent(parent, *last).await {
+                    let staged = if start.elapsed() >= stage_grace() {
+                        node.staged_parent(parent, *last).await
+                    } else {
+                        None
+                    };
+                    if let Some(staged) = staged {
                         break validate_payload(
                             &p,
                             &parent,
@@ -1719,7 +1905,7 @@ where
                 if start.elapsed() >= VERIFY_WAIT_MAX {
                     break Err("payload or executed parent unavailable within wait window");
                 }
-                tokio::time::sleep(POLL_INTERVAL).await;
+                node.wait_for_progress().await;
             };
             // RC17 vote-emission logging: record every verify() resolution —
             // verdict, elapsed, view — so an absent signer bit can be
@@ -1835,7 +2021,7 @@ where
                     node.request_payload(digest_bytes);
                     last_request = Some(Instant::now());
                 }
-                tokio::time::sleep(POLL_INTERVAL).await;
+                node.wait_for_progress().await;
             };
             // RC17 vote-emission logging: every certify() resolution — this
             // is where our finalize-vote originates. Bitmap presence with no
@@ -2441,6 +2627,103 @@ mod tests {
             rt().block_on(async { node.mempool.lock().await.is_empty() }),
             "post-block recheck must evict txs that fail check_tx"
         );
+    }
+
+    /// Between full rechecks only the senders the block touched are
+    /// rechecked: a tx recorded under an untouched sender stays until the
+    /// next full recheck height, then goes like any other invalid tx.
+    #[test]
+    fn test_mempool_recheck_is_limited_to_touched_senders() {
+        let node = make_layer_node();
+        let recorded = bytes::Bytes::from_static(b"\xff\xferecorded-sender");
+        let unrecorded = bytes::Bytes::from_static(b"\xff\xfeunknown-sender");
+        rt().block_on(async {
+            let mut pool = node.mempool.lock().await;
+            pool.submit_checked(
+                recorded.clone(),
+                Some(crate::mempool::TxMeta {
+                    sender: "juno1untouched".to_string(),
+                    sequence: 0,
+                    store_code: false,
+                }),
+            )
+            .unwrap();
+            pool.submit(unrecorded.clone()).unwrap();
+        });
+        let mut parent = genesis_parent();
+        for height in 1..FULL_MEMPOOL_RECHECK_INTERVAL {
+            let payload = valid_child(&node, height, parent);
+            parent = insert_payload_sync(&node, payload);
+            assert_eq!(rt().block_on(node.finalize(parent)).map(|r| r.0), Some(height));
+            rt().block_on(async {
+                let pool = node.mempool.lock().await;
+                assert!(pool.contains(&tx_hash(&recorded)), "untouched sender is not rechecked yet");
+                assert!(!pool.contains(&tx_hash(&unrecorded)), "unknown sender is always rechecked");
+            });
+        }
+        let payload = valid_child(&node, FULL_MEMPOOL_RECHECK_INTERVAL, parent);
+        let digest = insert_payload_sync(&node, payload);
+        assert!(rt().block_on(node.finalize(digest)).is_some());
+        assert!(
+            rt().block_on(async { node.mempool.lock().await.is_empty() }),
+            "the full recheck evicts it"
+        );
+    }
+
+    /// A waiting loop is woken by an admitted payload instead of sleeping
+    /// out its poll interval.
+    #[test]
+    fn test_admitted_payload_wakes_waiters() {
+        let node = make_layer_node();
+        let payload = valid_child(&node, 1, genesis_parent());
+        let runtime = rt();
+        runtime.block_on(async {
+            let waiter = node.clone();
+            let waited = tokio::spawn(async move {
+                let start = Instant::now();
+                // Far longer than POLL_INTERVAL: only a wake-up ends it early.
+                let _ = tokio::time::timeout(Duration::from_secs(5), waiter.progress.notified()).await;
+                start.elapsed()
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(node.accept_peer_payload(payload).await, Ok(true));
+            assert!(waited.await.unwrap() < Duration::from_secs(2));
+        });
+    }
+
+    /// Over the byte budget, an unsolicited payload that does not improve
+    /// the window is refused, and one that does displaces the furthest.
+    #[test]
+    fn test_pending_payload_byte_budget() {
+        let node = make_layer_node();
+        let budget = pending_payload_byte_budget();
+        let transaction = bytes::Bytes::from(vec![7u8; MAX_BLOCK_TX_BYTES / 2]);
+        let per_payload = transaction.len();
+        let fits = budget / per_payload;
+        rt().block_on(async {
+            node.note_height_observed(10_000);
+            for offset in 0..fits as u64 {
+                let mut payload = make_payload_at_genesis_time(10 + offset, [offset as u8; 32]);
+                payload.txs = vec![transaction.clone()];
+                assert_eq!(node.accept_peer_payload(payload).await, Ok(true));
+            }
+            assert_eq!(node.pending_len().await, fits);
+            // Above every buffered height: refused.
+            let mut far = make_payload_at_genesis_time(5_000, [200u8; 32]);
+            far.txs = vec![transaction.clone()];
+            assert_eq!(
+                node.accept_peer_payload(far).await,
+                Err("pending payload byte budget reached")
+            );
+            // Below the highest buffered height: admitted, displacing it.
+            let mut near = make_payload_at_genesis_time(5, [201u8; 32]);
+            near.txs = vec![transaction.clone()];
+            assert_eq!(node.accept_peer_payload(near).await, Ok(true));
+            assert_eq!(node.pending_len().await, fits);
+            let pending = node.pending_payloads.lock().await;
+            assert!(pending.values().all(|p| p.height != 10 + fits as u64 - 1));
+            assert!(pending.values().any(|p| p.height == 5));
+        });
     }
 
     #[test]

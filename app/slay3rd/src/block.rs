@@ -54,10 +54,18 @@ impl BlockPayload {
     /// Compute the SHA-256 digest of the serialized payload.
     /// This is the value used as the consensus Digest.
     pub fn digest(&self) -> [u8; 32] {
+        self.to_bytes_and_digest().1
+    }
+
+    /// The serialized payload together with its digest, from one
+    /// serialization. Callers that need both (execution, the payload store)
+    /// use this instead of serializing once for each.
+    pub fn to_bytes_and_digest(&self) -> (Vec<u8>, [u8; 32]) {
         let bytes = self.to_bytes();
         let mut hasher = Sha256::new();
         hasher.update(&bytes);
-        hasher.finalize().into()
+        let digest = hasher.finalize().into();
+        (bytes, digest)
     }
 }
 

@@ -22,37 +22,69 @@ pub const DEFAULT_TX_INDEX_CAPACITY: usize = 100_000;
 /// Codespace reported for failed txs (matches the convention in `layer_std::api::tx`).
 const ERROR_CODESPACE: &str = "slay3r";
 
+/// Default byte budget for the in-memory window (protobuf-encoded size of
+/// the held responses). Override with `JC_TX_INDEX_BYTES`.
+pub const DEFAULT_TX_INDEX_BYTES: usize = 256 * 1024 * 1024;
+
 struct Inner {
-    map: HashMap<String, TxResponse>,
+    map: HashMap<String, (TxResponse, usize)>,
     order: VecDeque<String>,
+    /// Sum of the encoded sizes of the held responses.
+    held_bytes: usize,
 }
 
 pub struct TxIndex {
     inner: Mutex<Inner>,
     capacity: usize,
+    byte_budget: usize,
 }
 
 impl TxIndex {
     pub fn new(capacity: usize) -> Self {
+        let byte_budget = std::env::var("JC_TX_INDEX_BYTES")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|bytes| *bytes > 0)
+            .unwrap_or(DEFAULT_TX_INDEX_BYTES);
+        Self::with_byte_budget(capacity, byte_budget)
+    }
+
+    /// A window bounded by both an entry count and a byte budget; whichever
+    /// is reached first evicts the oldest entries. The newest entry is
+    /// always kept, even when it alone exceeds the budget.
+    pub fn with_byte_budget(capacity: usize, byte_budget: usize) -> Self {
         TxIndex {
             inner: Mutex::new(Inner {
                 map: HashMap::new(),
                 order: VecDeque::new(),
+                held_bytes: 0,
             }),
             capacity: capacity.max(1),
+            byte_budget: byte_budget.max(1),
         }
+    }
+
+    /// Encoded bytes currently held.
+    pub fn held_bytes(&self) -> usize {
+        self.inner.lock().expect("tx index lock poisoned").held_bytes
     }
 
     /// Insert a result keyed by its (upper-case hex) txhash.
     pub fn insert(&self, resp: TxResponse) {
         let key = normalize(&resp.txhash);
+        let encoded_size = prost::Message::encoded_len(&resp);
         let mut g = self.inner.lock().expect("tx index lock poisoned");
-        if g.map.insert(key.clone(), resp).is_none() {
-            g.order.push_back(key);
-            while g.order.len() > self.capacity {
-                if let Some(old) = g.order.pop_front() {
-                    g.map.remove(&old);
-                }
+        g.held_bytes += encoded_size;
+        match g.map.insert(key.clone(), (resp, encoded_size)) {
+            Some((_, replaced_size)) => g.held_bytes -= replaced_size,
+            None => g.order.push_back(key),
+        }
+        while g.order.len() > self.capacity
+            || (g.held_bytes > self.byte_budget && g.order.len() > 1)
+        {
+            let Some(oldest) = g.order.pop_front() else { break };
+            if let Some((_, evicted_size)) = g.map.remove(&oldest) {
+                g.held_bytes -= evicted_size;
             }
         }
     }
@@ -60,7 +92,7 @@ impl TxIndex {
     /// Look up a result by txhash (case-insensitive, optional `0x` prefix).
     pub fn get(&self, hash: &str) -> Option<TxResponse> {
         let g = self.inner.lock().expect("tx index lock poisoned");
-        g.map.get(&normalize(hash)).cloned()
+        g.map.get(&normalize(hash)).map(|(response, _)| response.clone())
     }
 
     pub fn len(&self) -> usize {
@@ -170,6 +202,34 @@ mod tests {
         assert!(idx.get("AA").is_none());
         assert!(idx.get("BB").is_some());
         assert!(idx.get("CC").is_some());
+    }
+
+    #[test]
+    fn evicts_oldest_beyond_byte_budget() {
+        let large = |hash: &str| TxResponse {
+            txhash: hash.to_string(),
+            raw_log: "x".repeat(1_000),
+            ..Default::default()
+        };
+        let one_entry = prost::Message::encoded_len(&large("AA"));
+        let idx = TxIndex::with_byte_budget(100, one_entry * 2 + 10);
+        idx.insert(large("AA"));
+        idx.insert(large("BB"));
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx.held_bytes(), one_entry * 2);
+        idx.insert(large("CC"));
+        assert_eq!(idx.len(), 2);
+        assert!(idx.get("AA").is_none());
+        assert!(idx.get("CC").is_some());
+        // Replacing an entry does not double-count it.
+        idx.insert(large("CC"));
+        assert_eq!(idx.held_bytes(), one_entry * 2);
+        // An entry larger than the whole budget is still kept, alone.
+        let tiny = TxIndex::with_byte_budget(100, 10);
+        tiny.insert(large("AA"));
+        tiny.insert(large("BB"));
+        assert_eq!(tiny.len(), 1);
+        assert!(tiny.get("BB").is_some());
     }
 
     #[test]
