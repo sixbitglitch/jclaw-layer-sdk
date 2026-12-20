@@ -441,30 +441,9 @@ pub fn verify<P: ParameterSet>(
         });
     }
 
-    // 2. Hash message
-    let mut digest = vec![0u8; P::DIGEST_BYTES];
-    shake256(&mut digest, message);
+    let (t, s) = target_and_signature_vector::<P>(message, signature);
 
-    // 3. Parse signature: [packed_s: SIG_BYTES - SALT_BYTES] [salt: SALT_BYTES]
-    // Note: reference C impl places salt at the END of the signature.
-    let salt = &signature[P::SIG_BYTES - P::SALT_BYTES..];
-    let packed_s = &signature[..P::SIG_BYTES - P::SALT_BYTES];
-
-    // 4. Compute t = H(digest || salt)
-    let mut t_enc = vec![0u8; P::M_BYTES];
-    let mut to_hash = vec![0u8; P::DIGEST_BYTES + P::SALT_BYTES];
-    to_hash[..P::DIGEST_BYTES].copy_from_slice(&digest);
-    to_hash[P::DIGEST_BYTES..].copy_from_slice(salt);
-    shake256(&mut t_enc, &to_hash);
-
-    let mut t = vec![0u8; P::M];
-    decode(&t_enc, &mut t, P::M);
-
-    // 5. Decode signature vector s
-    let mut s = vec![0u8; P::K * P::N];
-    decode(packed_s, &mut s, P::K * P::N);
-
-    // 6. Evaluate public map. Large parameter sets (MAYO-3/5) stream the
+    // Evaluate the public map. Large parameter sets (MAYO-3/5) stream the
     // public-key expansion row-by-row to bound peak memory; small sets
     // materialise P1/P2/P3 up front (faster, single AES pass).
     let ps = if P::STREAM_EXPAND {
@@ -475,12 +454,113 @@ pub fn verify<P: ParameterSet>(
         let (p1, p2, p3) = expand_pk::<P>(cpk)?;
         calculate_ps::<P>(&p1, &p2, &p3, &s)
     };
-    let mut sps = calculate_sps::<P>(&ps, &s);
-    let mut y = vec![0u8; P::M];
-    compute_rhs::<P>(&mut sps, &t, &mut y);
+    Ok(public_map_matches_target::<P>(&ps, &s, &t))
+}
 
-    // 7. Compare y == 0 (since compute_rhs XORs with t, y should be 0 for valid sig)
-    // Actually compute_rhs computes: y = t XOR temp, where temp = eval(public_map)
-    // For a valid signature, eval(public_map) should equal t, so y should be 0.
-    Ok(y.iter().all(|&b| b == 0))
+/// Steps shared by every verification path: hash the message, derive the
+/// target `t = H(H(message) || salt)` and decode the signature vector `s`.
+/// `signature` must already have length `P::SIG_BYTES`.
+fn target_and_signature_vector<P: ParameterSet>(
+    message: &[u8],
+    signature: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
+    // Hash message
+    let mut digest = vec![0u8; P::DIGEST_BYTES];
+    shake256(&mut digest, message);
+
+    // Parse signature: [packed_s: SIG_BYTES - SALT_BYTES] [salt: SALT_BYTES]
+    // Note: reference C impl places salt at the END of the signature.
+    let salt = &signature[P::SIG_BYTES - P::SALT_BYTES..];
+    let packed_s = &signature[..P::SIG_BYTES - P::SALT_BYTES];
+
+    // Compute t = H(digest || salt)
+    let mut t_enc = vec![0u8; P::M_BYTES];
+    let mut to_hash = vec![0u8; P::DIGEST_BYTES + P::SALT_BYTES];
+    to_hash[..P::DIGEST_BYTES].copy_from_slice(&digest);
+    to_hash[P::DIGEST_BYTES..].copy_from_slice(salt);
+    shake256(&mut t_enc, &to_hash);
+
+    let mut t = vec![0u8; P::M];
+    decode(&t_enc, &mut t, P::M);
+
+    // Decode signature vector s
+    let mut s = vec![0u8; P::K * P::N];
+    decode(packed_s, &mut s, P::K * P::N);
+
+    (t, s)
+}
+
+/// Final step shared by every verification path: fold `P * S^t` into
+/// `S * P * S^t`, reduce, and compare with the target. `compute_rhs` yields
+/// `y = t XOR eval(public_map)`, which is all-zero exactly for a valid
+/// signature.
+fn public_map_matches_target<P: ParameterSet>(ps: &[u64], s: &[u8], t: &[u8]) -> bool {
+    let mut sps = calculate_sps::<P>(ps, s);
+    let mut y = vec![0u8; P::M];
+    compute_rhs::<P>(&mut sps, t, &mut y);
+    y.iter().all(|&b| b == 0)
+}
+
+// ---------------------------------------------------------------------------
+// Verification against a public key expanded once
+// ---------------------------------------------------------------------------
+
+/// A MAYO public key with P1, P2 and P3 expanded once and kept.
+///
+/// [`verify`] regenerates P1 and P2 from the 16-byte seed on every call:
+/// for MAYO-2 that is 101,376 bytes of AES-128-CTR keystream per signature.
+/// A verifier that checks many signatures under the same few keys (a
+/// validator checking its peers' votes) can expand each key once and reuse
+/// it; every later verification then needs no AES at all.
+///
+/// Accepts and rejects exactly the same `(message, signature)` pairs as
+/// [`verify`] with the compact key this was expanded from. Memory per key is
+/// `P::EPK_LIMBS * 8` bytes (106,272 bytes for MAYO-2).
+#[derive(Clone)]
+pub struct ExpandedPublicKey<P: ParameterSet> {
+    p1: Vec<u64>,
+    p2: Vec<u64>,
+    p3: Vec<u64>,
+    parameter_set: core::marker::PhantomData<P>,
+}
+
+impl<P: ParameterSet> ExpandedPublicKey<P> {
+    /// Expand a compact public key.
+    ///
+    /// # Errors
+    /// Returns `Error::InvalidLength` if `cpk` is not `P::PK_BYTES` long.
+    pub fn expand(cpk: &[u8]) -> Result<Self, Error> {
+        let (p1, p2, p3) = expand_pk::<P>(cpk)?;
+        Ok(Self {
+            p1,
+            p2,
+            p3,
+            parameter_set: core::marker::PhantomData,
+        })
+    }
+
+    /// Verify a MAYO signature under this key.
+    ///
+    /// # Errors
+    /// Returns `Error::InvalidLength` if `signature` is not `P::SIG_BYTES`
+    /// long.
+    pub fn verify(&self, message: &[u8], signature: &[u8]) -> Result<bool, Error> {
+        if signature.len() != P::SIG_BYTES {
+            return Err(Error::InvalidLength {
+                expected: P::SIG_BYTES,
+                actual: signature.len(),
+            });
+        }
+        let (t, s) = target_and_signature_vector::<P>(message, signature);
+        let ps = calculate_ps::<P>(&self.p1, &self.p2, &self.p3, &s);
+        Ok(public_map_matches_target::<P>(&ps, &s, &t))
+    }
+}
+
+impl<P: ParameterSet> core::fmt::Debug for ExpandedPublicKey<P> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExpandedPublicKey")
+            .field("parameter_set", &P::NAME)
+            .finish()
+    }
 }

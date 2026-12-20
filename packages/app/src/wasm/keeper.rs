@@ -67,6 +67,38 @@ const CONTRACT_COUNTER: Item<u64> = Item::new("contract_count");
 // the 2026-10-02 h142867 divergence.)
 pub(crate) const CODE_BYTES: Map<&[u8], Vec<u8>> = Map::new("code_bytes");
 
+/// Full storage key of a `CODE_BYTES` entry, minus the 32-byte checksum.
+///
+/// Found by writing one entry through the bucket into a scratch store and
+/// reading the raw key back, so it cannot drift from how the bucket and the
+/// `wasm` namespace actually lay keys out.
+fn code_bytes_key_prefix() -> &'static [u8] {
+    static PREFIX: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    PREFIX.get_or_init(|| {
+        use layer_storage::{MemoryStore, PersistentStorage};
+        let checksum = [0u8; 32];
+        let meter = GasMeter::infinite();
+        let scratch = MemoryStore::default();
+        let mut writer = scratch.writer();
+        {
+            let mut wasm_store = prefixed(&mut writer, NAMESPACE_WASM);
+            CODE_BYTES
+                .save(&mut wasm_store, &meter, &checksum[..], &Vec::new())
+                .expect("scratch store write cannot fail");
+        }
+        let mut key = writer
+            .range(&meter, None, None, cosmwasm_std::Order::Ascending)
+            .expect("scratch store range cannot fail")
+            .next()
+            .expect("the entry just written")
+            .expect("scratch store read cannot fail")
+            .0;
+        assert!(key.ends_with(&checksum), "code_bytes key must end with the checksum");
+        key.truncate(key.len() - checksum.len());
+        key
+    })
+}
+
 // TODO: ideally we can derive these from the actual buckets for no typos.
 // But for now, this is easier to write than building some auto-magic framework
 pub fn parse_keys(bucket: &str, key: Vec<u8>) -> Vec<String> {
@@ -142,6 +174,31 @@ pub struct WasmConfig {
 }
 
 impl Wasm {
+    /// Checksums of the `wasm/code_bytes` entries among `keys`; every other
+    /// key is ignored.
+    pub(crate) fn code_checksums_among<'a>(
+        keys: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Vec<[u8; 32]> {
+        let prefix = code_bytes_key_prefix();
+        keys.into_iter()
+            .filter(|key| key.len() == prefix.len() + 32 && key.starts_with(prefix))
+            .filter_map(|key| <[u8; 32]>::try_from(&key[prefix.len()..]).ok())
+            .collect()
+    }
+
+    /// Tell the VM cache that the blobs for `checksums` are now part of
+    /// committed state, so calls into that code can skip reloading the blob.
+    pub(crate) fn note_code_committed(&self, checksums: impl IntoIterator<Item = [u8; 32]>) {
+        for checksum in checksums {
+            self.cache.note_code_committed(checksum);
+        }
+    }
+
+    /// Committed state is being replaced wholesale; drop what was recorded.
+    pub(crate) fn forget_committed_code(&self) {
+        self.cache.forget_committed_code();
+    }
+
     pub fn new(config: &WasmConfig) -> Self {
         // ensure path exists
         let path = config.cache_dir.as_str();
@@ -383,9 +440,11 @@ impl Wasm {
                 }
                 let info = build_info(&sender, funds);
 
-                // TEMP DEBUG: dump the raw contract msg bytes to diagnose the
-                // "Invalid type" ExecuteMsg parse failure on devnet.
-                tracing::info!(
+                // Full message dump, for diagnosing contract parse failures.
+                // At debug level the lossy copy and the log line are skipped
+                // entirely in normal running (it was an info line on every
+                // execute, on the block execution thread).
+                tracing::debug!(
                     contract = %contract_addr,
                     msg_len = msg.len(),
                     msg_utf8 = %String::from_utf8_lossy(&msg),

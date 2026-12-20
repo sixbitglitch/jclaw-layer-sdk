@@ -5,6 +5,7 @@ mod error;
 pub mod genesis;
 mod ibc;
 mod sm;
+mod state_tree;
 mod sync;
 pub(crate) mod testing;
 mod wasm;

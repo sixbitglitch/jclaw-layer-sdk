@@ -869,7 +869,23 @@ fn main() {
     // {data_dir}/consensus so a binary-swap upgrade resumes cleanly.
     let consensus_dir = config.consensus_storage_path();
     std::fs::create_dir_all(&consensus_dir).expect("Failed to create consensus directory");
+    // The runtime's default is two worker threads whatever the host has, so
+    // block execution, signature checks, p2p and gRPC all share two cores.
+    // Use what the host offers (never fewer than the previous two);
+    // JC_RUNTIME_WORKER_THREADS overrides.
+    let worker_threads = std::env::var("JC_RUNTIME_WORKER_THREADS")
+        .ok()
+        .and_then(|text| text.trim().parse::<usize>().ok())
+        .filter(|count| *count > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(2)
+                .max(2)
+        });
+    info!(worker_threads, "runtime worker threads");
     let runner_cfg = commonware_runtime::tokio::Config::new()
+        .with_worker_threads(worker_threads)
         .with_storage_directory(std::path::PathBuf::from(&consensus_dir));
     let runner = commonware_runtime::tokio::Runner::new(runner_cfg);
     runner.start(|context| async move {

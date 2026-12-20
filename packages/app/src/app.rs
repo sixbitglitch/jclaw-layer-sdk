@@ -13,6 +13,7 @@ use cosmwasm_std::{BlockInfo, Coin, Decimal, StdError, Uint128};
 
 use crate::genesis::GenesisState;
 use crate::sm::StateMachine;
+use crate::state_tree::{leaf_hash, merkle_path, merkle_root, merkle_root_parallel, StateTree};
 use crate::{
     auth::TxData,
     error::{PulsarError, PulsarResult},
@@ -138,12 +139,14 @@ pub struct App<T: PersistentStorage> {
     /// only). `None` disables the floor. Not part of consensus state.
     min_gas_price: Option<MinGasPrice>,
 
-    /// In-memory leaf index over all non-`'_` consensus keys — the same set
-    /// `state_root_over` scans. `None` until first use (lazy one-time
-    /// O(state) build) and invalidated on bulk imports. Incremental
-    /// per-commit updates keep it identical to committed state; roots
-    /// computed from it are byte-identical to the full scan (KAT-tested).
-    root_index: Option<std::collections::BTreeMap<Vec<u8>, [u8; 32]>>,
+    /// In-memory Merkle tree over all non-`'_'` consensus keys — the same
+    /// set `state_root_over` scans, with every level kept so a block only
+    /// rehashes what it changed (see `state_tree`). `None` until first use
+    /// (one O(state) build) and dropped on bulk imports. It is updated only
+    /// after a block's storage commit succeeds, so it always describes
+    /// committed state; its roots and proofs are byte-identical to the full
+    /// scan (KAT-tested).
+    state_tree: Option<StateTree>,
 
     data: Option<InnerData>,
 }
@@ -259,7 +262,7 @@ impl<T: PersistentStorage + 'static> App<T> {
             storage,
             logic,
             min_gas_price: None,
-            root_index: None,
+            state_tree: None,
             data: None,
         }
     }
@@ -277,8 +280,9 @@ impl<T: PersistentStorage + 'static> App<T> {
     /// If this fails with AppLoadError::NoStoredState, then we wait for init to be called.
     /// Otherwise we fail on loading.
     pub fn load_from_storage(&mut self) -> Result<(), AppLoadError> {
-        // Any (re)load supersedes whatever the index was tracking.
-        self.root_index = None;
+        // Any (re)load supersedes whatever the tree was tracking.
+        self.state_tree = None;
+        self.logic.wasm.forget_committed_code();
         let meter = GasMeter::infinite();
         let (state, block) = {
             let reader = self.storage.reader();
@@ -373,7 +377,8 @@ impl<T: PersistentStorage + 'static> App<T> {
 
         // Genesis state root — the first block's payload carries this so
         // membership proofs work from height 1 onward.
-        self.root_index = None; // genesis writes bypassed the tracker
+        self.state_tree = None; // genesis writes bypassed the tracker
+        self.logic.wasm.forget_committed_code();
         self.store_state_root()?;
 
         Ok(InitChainResponse {
@@ -719,7 +724,7 @@ impl<T: PersistentStorage + 'static> App<T> {
         // RC17 incremental root: the leaf index must reflect committed
         // (pre-block) state — ensure it before opening the block writer,
         // but only once the block has passed validity checks.
-        let root_rebuild_ms = self.ensure_root_index()?;
+        let root_rebuild_ms = self.ensure_state_tree()?;
 
         let mut writer = TrackingWriter::new(self.storage.writer());
 
@@ -774,10 +779,12 @@ impl<T: PersistentStorage + 'static> App<T> {
         // Byte-identical to `state_root_over` on the post-write state
         // (KAT: incremental_root_matches_full_scan).
         let root_start = std::time::Instant::now();
-        let root = root_with_pending(
-            self.root_index.as_ref().expect("root index ensured above"),
-            &writer.dirty,
-        );
+        let tree_update = self
+            .state_tree
+            .as_ref()
+            .expect("state tree ensured above")
+            .prepare(&writer.dirty);
+        let root = tree_update.root();
         tracing::info!(
             height = full_block.height,
             root_scan_ms = root_start.elapsed().as_millis() as u64,
@@ -786,21 +793,44 @@ impl<T: PersistentStorage + 'static> App<T> {
         );
         STATE_ROOT.save(&mut writer, &meter, &root)?;
         if commit {
-            let dirty = std::mem::take(&mut writer.dirty);
+            let stored_code = crate::wasm::Wasm::code_checksums_among(
+                writer
+                    .dirty
+                    .iter()
+                    .filter(|(_, operation)| operation.is_some())
+                    .map(|(key, _)| key.as_slice()),
+            );
+            // Nothing deletes a code blob today. If a block ever does, the
+            // record of committed blobs is no longer a subset of state, so
+            // start it again from nothing rather than trust it.
+            let code_was_deleted = !crate::wasm::Wasm::code_checksums_among(
+                writer
+                    .dirty
+                    .iter()
+                    .filter(|(_, operation)| operation.is_none())
+                    .map(|(key, _)| key.as_slice()),
+            )
+            .is_empty();
             writer.commit(&meter)?;
+            if code_was_deleted {
+                self.logic.wasm.forget_committed_code();
+            }
+            self.logic.wasm.note_code_committed(stored_code);
 
-            // Fold the same ops into the index — now matching committed state.
-            if let Some(index) = self.root_index.as_mut() {
-                for (key, op) in &dirty {
-                    match op {
-                        Some(v) => {
-                            index.insert(key.clone(), leaf_hash(key, v));
-                        }
-                        None => {
-                            index.remove(key);
-                        }
-                    }
-                }
+            // Storage now holds the block: bring the tree to the same state.
+            // An update that no longer fits the tree cannot happen while
+            // `&mut self` is held from prepare to here; if it ever does, drop
+            // the tree so the next block rebuilds it from committed state.
+            let installed = self
+                .state_tree
+                .as_mut()
+                .map(|tree| tree.install(tree_update));
+            if !matches!(installed, Some(Ok(()))) {
+                tracing::error!(
+                    height = block.height,
+                    "state tree update did not apply; rebuilding from storage on next use"
+                );
+                self.state_tree = None;
             }
 
             // update block in cache
@@ -1009,6 +1039,46 @@ impl<T: PersistentStorage + 'static> App<T> {
         Ok(())
     }
 
+    /// Persist a block's `TxResponse`s in ONE storage commit, keeping the
+    /// first record for a hash (a re-included tx must not replace its
+    /// original execution record). Each entry is `(lookup hash, stored hash,
+    /// encoded response)`: an entry is skipped when a record already exists
+    /// under its lookup hash, including one written earlier in this batch.
+    ///
+    /// Same end state as calling `get_tx_response` + `set_tx_response` per
+    /// entry, without a commit per transaction. Sidecar keys only — no
+    /// effect on the state root.
+    pub fn set_tx_responses_keep_first(
+        &mut self,
+        entries: &[(String, String, Vec<u8>)],
+    ) -> PulsarResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let meter = GasMeter::infinite();
+        let mut writer = self.storage.writer();
+        let mut wrote_any = false;
+        for (lookup_hash, stored_hash, encoded) in entries {
+            let lookup_key = format!("{}{}", TX_RESPONSE_KEY_PREFIX, lookup_hash);
+            let existing = Item::<Vec<u8>>::new(&lookup_key)
+                .may_load(&writer, &meter)
+                .ok()
+                .flatten();
+            if existing.is_some() {
+                continue;
+            }
+            let stored_key = format!("{}{}", TX_RESPONSE_KEY_PREFIX, stored_hash);
+            Item::<Vec<u8>>::new(&stored_key).save(&mut writer, &meter, encoded)?;
+            wrote_any = true;
+        }
+        if wrote_any {
+            writer.commit(&meter)?;
+        } else {
+            writer.abort();
+        }
+        Ok(())
+    }
+
     /// Retrieve the prost-encoded `TxResponse` for `txhash`, if indexed.
     pub fn get_tx_response(&self, txhash: &str) -> Option<Vec<u8>> {
         let meter = GasMeter::infinite();
@@ -1132,43 +1202,47 @@ impl<T: PersistentStorage + 'static> App<T> {
         root
     }
 
-    /// Rebuild the in-memory leaf index from committed state — the one
-    /// O(state) scan, amortized to startup and snapshot import instead of
+    /// Rebuild the in-memory state tree from committed state — the one
+    /// O(state) scan, paid at startup and after a snapshot import instead of
     /// every block (INC-exec-lag-idx2: the per-block scan was the wedge).
-    fn rebuild_root_index(&mut self) -> PulsarResult<()> {
+    fn rebuild_state_tree(&mut self) -> PulsarResult<()> {
         let reader = self.storage.reader();
         let meter = GasMeter::infinite();
-        let iter = consensus_entries(&reader, &meter)?;
-        let mut index = std::collections::BTreeMap::new();
-        for entry in iter {
+        let mut entries: Vec<(Vec<u8>, [u8; 32])> = Vec::new();
+        for entry in consensus_entries(&reader, &meter)? {
             let (key, value) = entry?;
-            index.insert(key.clone(), leaf_hash(&key, &value));
+            let leaf = leaf_hash(&key, &value);
+            entries.push((key, leaf));
         }
         reader.abort();
-        self.root_index = Some(index);
+        // This scan saw all of committed state, so it also knows which wasm
+        // blobs are committed.
+        self.logic.wasm.note_code_committed(crate::wasm::Wasm::code_checksums_among(
+            entries.iter().map(|(key, _)| key.as_slice()),
+        ));
+        let tree = StateTree::from_sorted_entries(entries).map_err(|_| {
+            StdError::generic_err("storage returned consensus keys out of order")
+        })?;
+        self.state_tree = Some(tree);
         Ok(())
     }
 
-    /// Returns the wall-clock ms spent rebuilding the index (0 when it
-    /// was already warm) so callers can attribute the cold-path cost.
-    fn ensure_root_index(&mut self) -> PulsarResult<u64> {
-        if self.root_index.is_none() {
+    /// Returns the wall-clock ms spent rebuilding the tree (0 when it was
+    /// already built) so callers can attribute the cold-path cost.
+    fn ensure_state_tree(&mut self) -> PulsarResult<u64> {
+        if self.state_tree.is_none() {
             let start = std::time::Instant::now();
-            self.rebuild_root_index()?;
+            self.rebuild_state_tree()?;
             return Ok(start.elapsed().as_millis() as u64);
         }
         Ok(0)
     }
 
-    /// Recompute the state root over committed state and persist it to the
-    /// `_state_root` sidecar item. Called at the end of `finalize_block`
-    /// (post-commit) and at `init` (post-genesis).
+    /// Persist the root of committed state to the `_state_root` sidecar
+    /// item. Called at `init` (post-genesis) and after a snapshot import.
     fn store_state_root(&mut self) -> PulsarResult<()> {
-        let _ = self.ensure_root_index()?;
-        let root = root_with_pending(
-            self.root_index.as_ref().unwrap(),
-            &std::collections::BTreeMap::new(),
-        );
+        let _ = self.ensure_state_tree()?;
+        let root = self.state_tree.as_ref().expect("state tree ensured above").root();
         let meter = GasMeter::infinite();
         let mut writer = self.storage.writer();
         STATE_ROOT.save(&mut writer, &meter, &root)?;
@@ -1198,6 +1272,31 @@ impl<T: PersistentStorage + 'static> App<T> {
             .may_load(&reader, &meter)?
             .map(|b| b.height)
             .unwrap_or(0);
+
+        // Fast path: the tree already holds every level, so the path is a
+        // lookup. The value comes from the same reader as the height, and
+        // its leaf hash must equal the tree's leaf — otherwise fall through
+        // to the full scan, which depends only on this reader.
+        if let Some(tree) = self.state_tree.as_ref() {
+            let value = reader.get(&meter, key)?;
+            match (tree.proof(key), value) {
+                (Some(proof), Some(value)) if proof.leaf == leaf_hash(key, &value) => {
+                    reader.abort();
+                    return Ok(Some(StateProof {
+                        state_height,
+                        key: key.to_vec(),
+                        value,
+                        leaf_index: proof.leaf_index as u64,
+                        siblings: proof.siblings,
+                    }));
+                }
+                (None, None) => {
+                    reader.abort();
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
 
         let iter = consensus_entries(&reader, &meter)?;
 
@@ -1289,7 +1388,7 @@ impl<T: PersistentStorage + 'static> App<T> {
 
         Ok(SnapshotExport {
             height,
-            state_root: merkle_root(&leaves),
+            state_root: merkle_root_parallel(leaves),
             format: SNAPSHOT_FORMAT_V2,
             chunks,
         })
@@ -1344,7 +1443,8 @@ impl<T: PersistentStorage + 'static> App<T> {
         self.load_from_storage().map_err(|e| {
             StdError::generic_err(format!("snapshot import: state load failed: {e}"))
         })?;
-        self.root_index = None; // imported writes bypassed the tracker
+        self.state_tree = None; // imported writes bypassed the tracker
+        self.logic.wasm.forget_committed_code();
         self.store_state_root()?;
         Ok(())
     }
@@ -1367,16 +1467,6 @@ fn consensus_entries<'a>(
     Ok(below.chain(above))
 }
 
-/// Leaf hash of one consensus KV entry — `sha256(0x00 || key || value)`.
-/// Single definition shared by the full scan and the incremental index.
-fn leaf_hash(key: &[u8], value: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update([0x00u8]);
-    h.update(key);
-    h.update(value);
-    h.finalize().into()
-}
-
 /// State root over every non-sidecar (`'_'`-prefixed keys excluded) entry of
 /// `store`, in ascending key order. Works over a reader (committed state) or
 /// a writer (state including its uncommitted writes).
@@ -1392,45 +1482,6 @@ fn state_root_over(store: &dyn ReadonlyStorage) -> PulsarResult<[u8; 32]> {
         leaves.push(leaf_hash(&key, &value));
     }
     Ok(merkle_root(&leaves))
-}
-
-/// State root over `index ⊕ pending` — byte-identical to `state_root_over`
-/// on the post-write state. Both maps are key-ascending, so the merge
-/// yields exactly the sorted leaf list the scan builds. `pending` holds the
-/// block's final op per key: `Some(value)` = write, `None` = delete.
-fn root_with_pending(
-    index: &std::collections::BTreeMap<Vec<u8>, [u8; 32]>,
-    pending: &std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-) -> [u8; 32] {
-    let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(index.len() + pending.len());
-    let mut pending_iter = pending.iter().peekable();
-    for (key, leaf) in index {
-        while let Some((pk, op)) = pending_iter.peek() {
-            if **pk < *key {
-                if let Some(v) = op {
-                    leaves.push(leaf_hash(pk, v));
-                }
-                pending_iter.next();
-            } else {
-                break;
-            }
-        }
-        match pending_iter.peek() {
-            Some((pk, op)) if **pk == *key => {
-                if let Some(v) = op {
-                    leaves.push(leaf_hash(pk, v));
-                }
-                pending_iter.next();
-            }
-            _ => leaves.push(*leaf),
-        }
-    }
-    for (pk, op) in pending_iter {
-        if let Some(v) = op {
-            leaves.push(leaf_hash(pk, v));
-        }
-    }
-    merkle_root(&leaves)
 }
 
 /// Per-block write tracker: wraps the block transaction and records the
@@ -1679,79 +1730,7 @@ pub fn verify_snapshot_root(records: &[(Vec<u8>, Vec<u8>)], expected_root: &[u8;
             h.finalize().into()
         })
         .collect();
-    merkle_root(&leaves) == *expected_root
-}
-
-/// Compute the root of a domain-separated binary Merkle tree over sorted
-/// leaf hashes. Odd nodes promote unchanged; a single leaf is its own root;
-/// the empty tree hashes to sha256 of the empty input.
-///
-/// Shared by `compute_state_root` (full-state root) and the proof-serving
-/// path in grpc.rs (path extraction over the same leaf list). The contract
-/// verifier in `contracts/light-client/src/merkle.rs` mirrors this exactly.
-pub(crate) fn merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
-    if leaves.is_empty() {
-        return Sha256::digest([]).into();
-    }
-    let mut level: Vec<[u8; 32]> = leaves.to_vec();
-    while level.len() > 1 {
-        let mut next = Vec::with_capacity((level.len() + 1) / 2);
-        let mut i = 0;
-        while i < level.len() {
-            if i + 1 < level.len() {
-                let mut h = Sha256::new();
-                h.update([0x01u8]);
-                h.update(level[i]);
-                h.update(level[i + 1]);
-                next.push(h.finalize().into());
-                i += 2;
-            } else {
-                next.push(level[i]);
-                i += 1;
-            }
-        }
-        level = next;
-    }
-    level[0]
-}
-
-/// Build the sibling path for the leaf at `index` in the same tree
-/// `merkle_root` constructs. Returns one entry per level, bottom-up:
-/// `Some(sibling)` means hash `sha256(0x01 || cur || sibling)` (or the
-/// mirrored order when the index bit is odd); `None` means the node
-/// promotes unchanged to the next level (odd node count — no sibling).
-pub(crate) fn merkle_path(leaves: &[[u8; 32]], index: usize) -> Vec<Option<[u8; 32]>> {
-    let mut siblings = Vec::new();
-    let mut level: Vec<[u8; 32]> = leaves.to_vec();
-    let mut idx = index;
-    while level.len() > 1 {
-        let sibling = if idx % 2 == 0 { idx + 1 } else { idx - 1 };
-        if sibling < level.len() {
-            siblings.push(Some(level[sibling]));
-        } else {
-            // Odd node count — this node promotes unchanged (no sibling).
-            siblings.push(None);
-        }
-        // build next level
-        let mut next = Vec::with_capacity((level.len() + 1) / 2);
-        let mut i = 0;
-        while i < level.len() {
-            if i + 1 < level.len() {
-                let mut h = Sha256::new();
-                h.update([0x01u8]);
-                h.update(level[i]);
-                h.update(level[i + 1]);
-                next.push(h.finalize().into());
-                i += 2;
-            } else {
-                next.push(level[i]);
-                i += 1;
-            }
-        }
-        level = next;
-        idx /= 2;
-    }
-    siblings
+    merkle_root_parallel(leaves) == *expected_root
 }
 
 #[cfg(test)]
@@ -1776,16 +1755,20 @@ mod tests {
             w.set(&meter, b"_sidecar/x", b"excluded").unwrap();
             w.commit(&meter).unwrap();
         }
-        // committed-state index — mirrors rebuild_root_index
-        let mut index = std::collections::BTreeMap::new();
-        {
+        // committed-state tree — mirrors rebuild_state_tree
+        let mut tree = {
             let reader = store.reader();
-            for e in consensus_entries(&reader, &meter).unwrap() {
-                let (k, v) = e.unwrap();
-                index.insert(k.clone(), leaf_hash(&k, &v));
-            }
+            let entries: Vec<(Vec<u8>, [u8; 32])> = consensus_entries(&reader, &meter)
+                .unwrap()
+                .map(|entry| {
+                    let (key, value) = entry.unwrap();
+                    let leaf = leaf_hash(&key, &value);
+                    (key, leaf)
+                })
+                .collect();
             reader.abort();
-        }
+            StateTree::from_sorted_entries(entries).unwrap()
+        };
         // mixed write batch through TrackingWriter
         let mut tw = TrackingWriter::new(store.writer());
         tw.set(&meter, b"key/0003", b"updated").unwrap();
@@ -1794,30 +1777,19 @@ mod tests {
         tw.set(&meter, b"key/0003", b"updated2").unwrap();
         tw.remove(&meter, b"key/9999").unwrap();
         tw.set(&meter, b"_sidecar/new", b"tracked-out").unwrap();
-        let incremental = root_with_pending(&index, &tw.dirty);
+        let update = tree.prepare(&tw.dirty);
         let scanned = state_root_over(&tw).unwrap();
-        assert_eq!(incremental, scanned);
-        // after commit + index merge, index root equals a fresh scan
-        let dirty = std::mem::take(&mut tw.dirty);
+        assert_eq!(update.root(), scanned);
+        // after commit + install, the tree root equals a fresh scan
         tw.commit(&meter).unwrap();
-        for (k, op) in &dirty {
-            match op {
-                Some(v) => {
-                    index.insert(k.clone(), leaf_hash(k, v));
-                }
-                None => {
-                    index.remove(k);
-                }
-            }
-        }
-        let post = merkle_root(&index.values().copied().collect::<Vec<_>>());
+        tree.install(update).unwrap();
         let rescanned = {
             let reader = store.reader();
             let r = state_root_over(&reader).unwrap();
             reader.abort();
             r
         };
-        assert_eq!(post, rescanned);
+        assert_eq!(tree.root(), rescanned);
     }
 
     use bytes::Bytes;
@@ -2414,6 +2386,99 @@ mod tests {
             .collect();
         assert_eq!(state_root_over(&reader).unwrap(), merkle_root(&leaves));
         reader.abort();
+    }
+
+    /// Proofs served from the stored tree must be identical to the ones the
+    /// full scan builds, for every key in state, and a key that is not in
+    /// state must get no proof on either path.
+    #[test]
+    fn state_proof_from_tree_matches_full_scan() {
+        let genesis = GenesisState {
+            bank: vec![BankAccount {
+                address: "juno1pkptre7fdkl6gfrzlesjjvhxhlc3r4gmdyychx".to_string(),
+                balance: coins(1_000, "ujclaw"),
+            }],
+            wasm: WasmParams {
+                gov_account: "juno1pkptre7fdkl6gfrzlesjjvhxhlc3r4gmdyychx".to_string(),
+            },
+        };
+        let mut app = App::new(
+            MemoryStore::default(),
+            StateMachine::new(&AppConfig::new("/tmp/slay3r/state_proof_tree_test")),
+        );
+        app.init(mock_init(&genesis)).unwrap();
+        assert!(app.state_tree.is_some(), "init builds the tree");
+
+        let keys: Vec<Vec<u8>> = {
+            let meter = GasMeter::infinite();
+            let reader = app.storage.reader();
+            let keys = consensus_entries(&reader, &meter)
+                .unwrap()
+                .map(|entry| entry.unwrap().0)
+                .collect();
+            reader.abort();
+            keys
+        };
+        assert!(!keys.is_empty());
+
+        let from_tree: Vec<_> = keys
+            .iter()
+            .map(|key| app.state_proof(key).unwrap().expect("key is in state"))
+            .collect();
+        assert!(app.state_proof(b"no such key").unwrap().is_none());
+
+        // Same questions answered by the scan.
+        app.state_tree = None;
+        let root = app.compute_state_root().unwrap();
+        for (key, tree_proof) in keys.iter().zip(&from_tree) {
+            let scan_proof = app.state_proof(key).unwrap().expect("key is in state");
+            assert_eq!(tree_proof.state_height, scan_proof.state_height);
+            assert_eq!(tree_proof.value, scan_proof.value);
+            assert_eq!(tree_proof.leaf_index, scan_proof.leaf_index);
+            assert_eq!(tree_proof.siblings, scan_proof.siblings);
+
+            // And the proof folds to the committed root.
+            let mut node = leaf_hash(key, &tree_proof.value);
+            let mut position = tree_proof.leaf_index;
+            for sibling in &tree_proof.siblings {
+                if let Some(sibling) = sibling {
+                    let mut hasher = Sha256::new();
+                    hasher.update([0x01u8]);
+                    if position % 2 == 0 {
+                        hasher.update(node);
+                        hasher.update(sibling);
+                    } else {
+                        hasher.update(sibling);
+                        hasher.update(node);
+                    }
+                    node = hasher.finalize().into();
+                }
+                position /= 2;
+            }
+            assert_eq!(node, root);
+        }
+        assert!(app.state_proof(b"no such key").unwrap().is_none());
+    }
+
+    /// One commit for a block's tx responses: first record for a hash wins,
+    /// against earlier blocks and within the batch.
+    #[test]
+    fn tx_responses_batch_keeps_first_record() {
+        let mut app = App::new(
+            MemoryStore::default(),
+            StateMachine::new(&AppConfig::new("/tmp/slay3r/tx_response_batch_test")),
+        );
+        app.set_tx_response("AA", b"original").unwrap();
+        app.set_tx_responses_keep_first(&[
+            ("AA".to_string(), "AA".to_string(), b"replacement".to_vec()),
+            ("BB".to_string(), "BB".to_string(), b"first".to_vec()),
+            ("BB".to_string(), "BB".to_string(), b"second".to_vec()),
+        ])
+        .unwrap();
+        assert_eq!(app.get_tx_response("AA").unwrap(), b"original");
+        assert_eq!(app.get_tx_response("BB").unwrap(), b"first");
+        app.set_tx_responses_keep_first(&[]).unwrap();
+        assert!(app.get_tx_response("CC").is_none());
     }
 
     /// State-sync export: chunk round-trip decodes every record, the

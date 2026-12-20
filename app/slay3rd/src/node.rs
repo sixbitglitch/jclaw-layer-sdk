@@ -635,55 +635,67 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> LayerNode<T, P>
             return;
         }
 
-        // Heights we already have: on disk, or buffered pending execution.
-        let held: HashSet<u64> = {
+        // Heights buffered pending execution.
+        let pending_heights: HashSet<u64> = {
             let pending = self.pending_payloads.lock().await;
-            let mut held: HashSet<u64> = pending.values().map(|p| p.height).collect();
-            held.extend(
-                (tip + 1..=target)
-                    .filter(|h| {
-                        self.store
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .contains_height(*h)
-                    }),
-            );
-            held
+            pending.values().map(|p| p.height).collect()
         };
 
         // Expire marks only after the solicited TTL; heights asked recently
         // are in-flight and are NOT re-requested this tick. (Was: marks died
         // at FETCH_RETRY and every missing range re-sent every tick — the
         // flood that wedged recovery under a ~10k-block gap.)
-        let mut runs: Vec<(u64, u64)> = Vec::new();
-        {
+        // No wholesale clear at MAX_REQUESTED_HEIGHTS: on gaps larger
+        // than the cap the clear re-requested the entire missing range
+        // every tick, flooding the peer's inbound path. Fresh marks
+        // already suppress re-requests via HEIGHT_REASK_AFTER, and the
+        // TTL retention above bounds the map on its own.
+        let in_flight: HashSet<u64> = {
             let mut req = self
                 .requested_heights
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             req.retain(|_, t| t.elapsed() < SOLICITED_HEIGHT_TTL);
-            // No wholesale clear at MAX_REQUESTED_HEIGHTS: on gaps larger
-            // than the cap the clear re-requested the entire missing range
-            // every tick, flooding the peer's inbound path. Fresh marks
-            // already suppress re-requests via HEIGHT_REASK_AFTER, and the
-            // TTL retention above bounds the map on its own.
+            req.iter()
+                .filter(|(_, asked_at)| asked_at.elapsed() < HEIGHT_REASK_AFTER)
+                .map(|(height, _)| *height)
+                .collect()
+        };
+
+        // Missing heights as ascending runs. Only the first
+        // BACKFILL_TICK_BUDGET missing heights can be requested this tick,
+        // so the walk stops there instead of covering the whole gap (up to
+        // BACKFILL_MAX_SPAN heights, four times a second, while lagging).
+        // The store is locked once for the walk, not once per height.
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        {
+            let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
             let mut run_start: Option<u64> = None;
+            let mut needed: u64 = 0;
+            let mut walked_to = tip;
             for h in (tip + 1)..=target {
-                let in_flight = req
-                    .get(&h)
-                    .map_or(false, |t| t.elapsed() < HEIGHT_REASK_AFTER);
-                let need = !held.contains(&h) && !in_flight;
+                if needed >= BACKFILL_TICK_BUDGET {
+                    break;
+                }
+                walked_to = h;
+                let need = !pending_heights.contains(&h)
+                    && !store.contains_height(h)
+                    && !in_flight.contains(&h);
                 match (need, run_start) {
-                    (true, None) => run_start = Some(h),
+                    (true, None) => {
+                        run_start = Some(h);
+                        needed += 1;
+                    }
+                    (true, Some(_)) => needed += 1,
                     (false, Some(start)) => {
                         runs.push((start, h - start));
                         run_start = None;
                     }
-                    _ => {}
+                    (false, None) => {}
                 }
             }
             if let Some(start) = run_start {
-                runs.push((start, target - start + 1));
+                runs.push((start, walked_to - start + 1));
             }
         }
         // Per-tick request budget: solicit the missing range in bounded
@@ -1341,20 +1353,25 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> LayerNode<T, P>
                     .zip(response.tx_results.iter())
                     .map(|(hash, res)| tx_response_from_result(hash, height, res))
                     .collect();
-                {
+                if !responses.is_empty() {
+                    // Keep-first: a re-included tx (mempool peeks without
+                    // removing, so committed txs can re-enter proposals)
+                    // must not clobber the original execution record.
+                    // Encoded outside the app lock and stored in one commit
+                    // for the block instead of one commit per transaction.
+                    let entries: Vec<(String, String, Vec<u8>)> = responses
+                        .iter()
+                        .map(|resp| {
+                            (
+                                crate::tx_index::normalize(&resp.txhash),
+                                resp.txhash.clone(),
+                                prost::Message::encode_to_vec(resp),
+                            )
+                        })
+                        .collect();
                     let mut app = self.app.write().await;
-                    for resp in &responses {
-                        // Keep-first: a re-included tx (mempool peeks without
-                        // removing, so committed txs can re-enter proposals)
-                        // must not clobber the original execution record.
-                        let key = crate::tx_index::normalize(&resp.txhash);
-                        if app.get_tx_response(&key).is_some() {
-                            continue;
-                        }
-                        let encoded = prost::Message::encode_to_vec(resp);
-                        if let Err(e) = app.set_tx_response(&resp.txhash, &encoded) {
-                            tracing::warn!(txhash = %resp.txhash, error = %e, "Failed to persist tx response");
-                        }
+                    if let Err(e) = app.set_tx_responses_keep_first(&entries) {
+                        tracing::warn!(height, error = %e, "Failed to persist tx responses");
                     }
                 }
                 for resp in responses {

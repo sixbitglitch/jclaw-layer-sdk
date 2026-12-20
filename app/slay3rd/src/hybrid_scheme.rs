@@ -48,7 +48,8 @@ use commonware_cryptography::certificate::{
 use commonware_cryptography::{ed25519, Digest};
 use commonware_parallel::Strategy;
 use commonware_utils::{ordered::Set, Faults, Participant};
-use junoclaw_mayo_verify::{Mayo2, ParameterSet};
+use junoclaw_mayo_verify::{ExpandedPublicKey, Mayo2, ParameterSet};
+use sha2::{Digest as _, Sha256};
 use rand_core::CryptoRngCore;
 
 /// The concrete classical scheme the hybrid scheme wraps.
@@ -85,12 +86,14 @@ fn namespaced_message<D: Digest>(namespace: &SchemeNamespace, subject: &SimplexS
 }
 
 /// Signs `msg` with MAYO2 using `sriracha-mayo` (Unix-only C-backed signing).
-/// The secret key is re-expanded from seed per call: `sriracha_mayo::SecretKey`
-/// holds C allocations and is not `Send`/`Sync`, so it cannot be stored in the
-/// scheme (which must be `Send + Sync` for the consensus actors).
+///
+/// A MAYO compact secret key IS its seed, so the key is wrapped directly.
+/// `SecretKey::from_seed` would also derive the whole public key (a full key
+/// generation) and throw it away on every vote; the signature produced is
+/// the same either way.
 #[cfg(unix)]
 fn sign_mayo(seed: &[u8], msg: &[u8]) -> Option<[u8; MAYO_SIG_BYTES]> {
-    let (_pk, sk) = sriracha_mayo::SecretKey::<sriracha_mayo::Mayo2>::from_seed(seed).ok()?;
+    let sk = sriracha_mayo::SecretKey::<sriracha_mayo::Mayo2>::try_from(seed).ok()?;
     let sig = sk.sign(msg).ok()?;
     let bytes: &[u8] = sig.as_ref();
     bytes.try_into().ok()
@@ -104,10 +107,183 @@ fn sign_mayo(_seed: &[u8], _msg: &[u8]) -> Option<[u8; MAYO_SIG_BYTES]> {
     None
 }
 
-/// Verifies a MAYO2 signature via the pure-Rust `junoclaw-mayo-verify` crate —
-/// works on every platform.
-fn mayo_verify(msg: &[u8], sig: &[u8], pk: &[u8]) -> bool {
-    junoclaw_mayo_verify::verify::<Mayo2>(msg, sig, pk).unwrap_or(false)
+/// Cap on remembered successful MAYO verifications. A view produces at most
+/// three subjects times the participant count, so this spans many views.
+const VERIFIED_SIGNATURE_CACHE_CAP: usize = 4096;
+
+/// Fewest signatures in one batch worth spreading across threads.
+const PARALLEL_VERIFY_MINIMUM: usize = 2;
+
+/// Upper bound on threads used to verify one batch of MAYO signatures.
+const MAXIMUM_VERIFY_THREADS: usize = 8;
+
+/// Identifies one (signer, message, signature) triple.
+type VerifiedSignatureId = [u8; 32];
+
+fn verified_signature_id(
+    signer_index: usize,
+    message: &[u8],
+    signature: &[u8; MAYO_SIG_BYTES],
+) -> VerifiedSignatureId {
+    let mut hasher = Sha256::new();
+    hasher.update((signer_index as u64).to_le_bytes());
+    hasher.update(signature);
+    hasher.update(message);
+    hasher.finalize().into()
+}
+
+/// FIFO-bounded set of MAYO signatures that already verified.
+///
+/// Every MAYO signature in a certificate was normally verified moments
+/// earlier as a vote, and the same certificate reaches a node from several
+/// peers. Verification is a pure function of (key, message, signature), so
+/// a triple that verified once verifies always: remembering it skips work
+/// without changing any accept/reject decision. Failures are never
+/// remembered, and the set is cleared of nothing on a miss — a miss just
+/// verifies in full.
+struct VerifiedSignatures {
+    cap: usize,
+    known: std::collections::HashSet<VerifiedSignatureId>,
+    order: VecDeque<VerifiedSignatureId>,
+}
+
+impl VerifiedSignatures {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            known: std::collections::HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn contains(&self, id: &VerifiedSignatureId) -> bool {
+        self.known.contains(id)
+    }
+
+    fn remember(&mut self, id: VerifiedSignatureId) {
+        if self.known.insert(id) {
+            self.order.push_back(id);
+        }
+        while self.order.len() > self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.known.remove(&oldest);
+            }
+        }
+    }
+}
+
+/// The participant set's MAYO2 verification keys, expanded once.
+///
+/// A compact MAYO2 public key is a seed plus P3; verifying against it means
+/// regenerating about 100 KB of P1/P2 with AES-128-CTR every time. The keys
+/// of a participant set never change for the life of a scheme, so the
+/// expansion is done at construction and shared by every clone.
+struct MayoVerifier {
+    expanded_keys: Vec<ExpandedPublicKey<Mayo2>>,
+    verified: Mutex<VerifiedSignatures>,
+    verify_threads: usize,
+}
+
+impl MayoVerifier {
+    fn new(compact_keys: &[Vec<u8>]) -> Option<Self> {
+        let expanded_keys = compact_keys
+            .iter()
+            .map(|compact_key| ExpandedPublicKey::<Mayo2>::expand(compact_key).ok())
+            .collect::<Option<Vec<_>>>()?;
+        let verify_threads = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .min(MAXIMUM_VERIFY_THREADS);
+        Some(Self {
+            expanded_keys,
+            verified: Mutex::new(VerifiedSignatures::new(VERIFIED_SIGNATURE_CACHE_CAP)),
+            verify_threads,
+        })
+    }
+
+    fn participant_count(&self) -> usize {
+        self.expanded_keys.len()
+    }
+
+    /// Full verification, no memo.
+    fn verify_uncached(
+        &self,
+        signer_index: usize,
+        message: &[u8],
+        signature: &[u8; MAYO_SIG_BYTES],
+    ) -> bool {
+        self.expanded_keys
+            .get(signer_index)
+            .is_some_and(|key| key.verify(message, signature).unwrap_or(false))
+    }
+
+    /// Verifies one signature. Same result as the plain MAYO2 verify.
+    fn verify(&self, signer_index: usize, message: &[u8], signature: &[u8; MAYO_SIG_BYTES]) -> bool {
+        self.verify_many(message, &[(signer_index, signature)])[0]
+    }
+
+    /// Verifies several signatures over one message; `result[i]` is the
+    /// verdict for `signatures[i]`. Each verdict equals what `verify` would
+    /// return for that entry alone — the batch only shares the memo lookup
+    /// and spreads the remaining work across threads.
+    fn verify_many(
+        &self,
+        message: &[u8],
+        signatures: &[(usize, &[u8; MAYO_SIG_BYTES])],
+    ) -> Vec<bool> {
+        let ids: Vec<VerifiedSignatureId> = signatures
+            .iter()
+            .map(|(signer_index, signature)| {
+                verified_signature_id(*signer_index, message, signature)
+            })
+            .collect();
+        let mut verdicts: Vec<bool> = {
+            let verified = self.verified.lock().expect("verified cache mutex poisoned");
+            ids.iter().map(|id| verified.contains(id)).collect()
+        };
+        let outstanding: Vec<usize> = (0..signatures.len())
+            .filter(|position| !verdicts[*position])
+            .collect();
+        if outstanding.is_empty() {
+            return verdicts;
+        }
+
+        let check = |position: usize| {
+            let (signer_index, signature) = signatures[position];
+            self.verify_uncached(signer_index, message, signature)
+        };
+        let thread_count = self.verify_threads.min(outstanding.len());
+        let outcomes: Vec<bool> =
+            if outstanding.len() < PARALLEL_VERIFY_MINIMUM || thread_count <= 1 {
+                outstanding.iter().map(|position| check(*position)).collect()
+            } else {
+                let positions_per_thread = outstanding.len().div_ceil(thread_count);
+                let mut outcomes = vec![false; outstanding.len()];
+                let check = &check;
+                std::thread::scope(|scope| {
+                    for (positions, slots) in outstanding
+                        .chunks(positions_per_thread)
+                        .zip(outcomes.chunks_mut(positions_per_thread))
+                    {
+                        scope.spawn(move || {
+                            for (position, slot) in positions.iter().zip(slots.iter_mut()) {
+                                *slot = check(*position);
+                            }
+                        });
+                    }
+                });
+                outcomes
+            };
+
+        let mut verified = self.verified.lock().expect("verified cache mutex poisoned");
+        for (position, outcome) in outstanding.into_iter().zip(outcomes) {
+            if outcome {
+                verified.remember(ids[position]);
+                verdicts[position] = true;
+            }
+        }
+        verdicts
+    }
 }
 
 /// Per-vote hybrid signature: classical BLS partial + MAYO2 signature,
@@ -351,7 +527,7 @@ fn encode_record(buf: &mut Vec<u8>, msg: &[u8], sig: &[u8; MAYO_SIG_BYTES]) {
 fn pq_quorum_met<'s>(
     carried: impl Iterator<Item = (Participant, &'s [u8; MAYO_SIG_BYTES])>,
     pq_quorum: usize,
-    verify: impl Fn(Participant, &[u8; MAYO_SIG_BYTES]) -> bool,
+    mut verify: impl FnMut(Participant, &[u8; MAYO_SIG_BYTES]) -> bool,
 ) -> bool {
     let mut valid = 0usize;
     for (signer, sig) in carried {
@@ -378,8 +554,9 @@ pub struct HybridScheme {
     /// the inner scheme's derived namespaces so both halves sign the same bytes.
     namespace: SchemeNamespace,
     /// MAYO2 verification keys indexed by participant index (same order as the
-    /// ordered Ed25519 participant set).
-    mayo_pks: Vec<Vec<u8>>,
+    /// ordered Ed25519 participant set), expanded once and shared by clones
+    /// together with the memo of signatures that already verified.
+    mayo_verifier: Arc<MayoVerifier>,
     /// This validator's MAYO seed (from_seed input), absent for verifier-only
     /// instances or non-Unix builds that cannot sign.
     mayo_seed: Option<Vec<u8>>,
@@ -428,10 +605,11 @@ impl HybridScheme {
         if pq_quorum == 0 || pq_quorum > n {
             return None;
         }
+        let mayo_verifier = Arc::new(MayoVerifier::new(&mayo_pks)?);
         Some(Self {
             inner,
             namespace: SchemeNamespace::new(base_namespace),
-            mayo_pks,
+            mayo_verifier,
             mayo_seed,
             pq_quorum,
             sig_cache: Arc::new(Mutex::new(SigCache::new(SIG_CACHE_CAP))),
@@ -453,7 +631,7 @@ impl Clone for HybridScheme {
         Self {
             inner: self.inner.clone(),
             namespace: self.namespace.clone(),
-            mayo_pks: self.mayo_pks.clone(),
+            mayo_verifier: Arc::clone(&self.mayo_verifier),
             mayo_seed: self.mayo_seed.clone(),
             pq_quorum: self.pq_quorum,
             sig_cache: Arc::clone(&self.sig_cache),
@@ -464,7 +642,7 @@ impl Clone for HybridScheme {
 impl fmt::Debug for HybridScheme {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HybridScheme")
-            .field("participants", &self.mayo_pks.len())
+            .field("participants", &self.mayo_verifier.participant_count())
             .field("pq_quorum", &self.pq_quorum)
             .field("has_mayo_seed", &self.mayo_seed.is_some())
             .finish()
@@ -546,11 +724,9 @@ impl CertificateScheme for HybridScheme {
         }
 
         // PQ half: MAYO2 sig against this signer's registered key.
-        let Some(mayo_pk) = self.mayo_pks.get(usize::from(attestation.signer)) else {
-            return false;
-        };
         let msg = namespaced_message(&self.namespace, &subject);
-        mayo_verify(&msg, &sig.pq, mayo_pk)
+        self.mayo_verifier
+            .verify(usize::from(attestation.signer), &msg, &sig.pq)
     }
 
     fn verify_attestations<R, D, I>(
@@ -594,21 +770,32 @@ impl CertificateScheme for HybridScheme {
 
         // MAYO-verify each classically-valid attestation.
         let msg = namespaced_message(&self.namespace, &subject);
-        let mut verified = Vec::new();
+        let mut candidates: Vec<(Attestation<Self>, [u8; MAYO_SIG_BYTES])> = Vec::new();
         for inner_att in inner_res.verified {
             let Some(hybrid) = orig.remove(&inner_att.signer) else {
                 continue;
             };
-            let sig = match hybrid.signature.get() {
-                Some(s) => s,
+            let pq = match hybrid.signature.get() {
+                Some(s) => s.pq,
                 None => {
                     invalid.push(inner_att.signer);
                     continue;
                 }
             };
-            match self.mayo_pks.get(usize::from(inner_att.signer)) {
-                Some(pk) if mayo_verify(&msg, &sig.pq, pk) => verified.push(hybrid),
-                _ => invalid.push(inner_att.signer),
+            candidates.push((hybrid, pq));
+        }
+        let to_check: Vec<(usize, &[u8; MAYO_SIG_BYTES])> = candidates
+            .iter()
+            .map(|(hybrid, pq)| (usize::from(hybrid.signer), pq))
+            .collect();
+        let verdicts = self.mayo_verifier.verify_many(&msg, &to_check);
+        drop(to_check);
+        let mut verified = Vec::new();
+        for ((hybrid, _), valid) in candidates.into_iter().zip(verdicts) {
+            if valid {
+                verified.push(hybrid);
+            } else {
+                invalid.push(hybrid.signer);
             }
         }
         // Any leftovers not returned by the inner batch are invalid.
@@ -627,7 +814,7 @@ impl CertificateScheme for HybridScheme {
         I::IntoIter: Send,
         M: Faults,
     {
-        let n = self.mayo_pks.len();
+        let n = self.mayo_verifier.participant_count();
         let mut inner_atts = Vec::new();
         let mut pq: BTreeMap<Participant, [u8; MAYO_SIG_BYTES]> = BTreeMap::new();
         let mut seen = BTreeSet::new();
@@ -680,7 +867,7 @@ impl CertificateScheme for HybridScheme {
 
         // Bitmap must cover exactly the participant set and be consistent
         // with the sig list.
-        if certificate.signers.len() != self.mayo_pks.len() {
+        if certificate.signers.len() != self.mayo_verifier.participant_count() {
             return false;
         }
         if certificate.pq_sigs.len() != certificate.signers.count() {
@@ -690,15 +877,23 @@ impl CertificateScheme for HybridScheme {
         // PQ half: independent quorum of valid MAYO signatures over the same
         // namespaced message.
         let msg = namespaced_message(&self.namespace, &subject);
-        pq_quorum_met(
-            certificate.signers.iter().zip(&certificate.pq_sigs),
-            self.pq_quorum,
-            |signer, sig| {
-                self.mayo_pks
-                    .get(usize::from(signer))
-                    .is_some_and(|pk| mayo_verify(&msg, sig, pk))
-            },
-        )
+        // All carried signatures are checked as one batch (memo first, the
+        // rest across threads). The rule itself is unchanged: every carried
+        // signature must be valid and there must be at least `pq_quorum`.
+        let carried: Vec<(Participant, &[u8; MAYO_SIG_BYTES])> = certificate
+            .signers
+            .iter()
+            .zip(&certificate.pq_sigs)
+            .collect();
+        let to_check: Vec<(usize, &[u8; MAYO_SIG_BYTES])> = carried
+            .iter()
+            .map(|(signer, sig)| (usize::from(*signer), *sig))
+            .collect();
+        let verdicts = self.mayo_verifier.verify_many(&msg, &to_check);
+        let mut verdicts = verdicts.into_iter();
+        pq_quorum_met(carried.into_iter(), self.pq_quorum, |_, _| {
+            verdicts.next().unwrap_or(false)
+        })
     }
 
     fn is_attributable() -> bool {
@@ -710,7 +905,7 @@ impl CertificateScheme for HybridScheme {
     }
 
     fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {
-        self.mayo_pks.len()
+        self.mayo_verifier.participant_count()
     }
 
     fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {
@@ -736,6 +931,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("mayo_sigs.log")
+    }
+
+    /// The expanded-key verifier, its memo and its threaded batch path must
+    /// give exactly the verdicts of the plain MAYO2 verify, for valid
+    /// signatures, tampered ones, wrong signers and wrong messages.
+    #[cfg(unix)]
+    #[test]
+    fn mayo_verifier_matches_plain_verification() {
+        let seeds: Vec<Vec<u8>> = (0u8..5)
+            .map(|signer| vec![signer + 1; Mayo2::SK_BYTES])
+            .collect();
+        let compact_keys: Vec<Vec<u8>> = seeds
+            .iter()
+            .map(|seed| {
+                let (public_key, _) =
+                    sriracha_mayo::SecretKey::<sriracha_mayo::Mayo2>::from_seed(seed).unwrap();
+                AsRef::<[u8]>::as_ref(&public_key).to_vec()
+            })
+            .collect();
+        let verifier = MayoVerifier::new(&compact_keys).unwrap();
+        let message = b"namespace || proposal".to_vec();
+        let other_message = b"namespace || another proposal".to_vec();
+        let signatures: Vec<[u8; MAYO_SIG_BYTES]> = seeds
+            .iter()
+            .map(|seed| sign_mayo(seed, &message).unwrap())
+            .collect();
+        let mut tampered = signatures[2];
+        tampered[7] ^= 0x40;
+
+        let plain = |signer_index: usize, checked_message: &[u8], signature: &[u8; MAYO_SIG_BYTES]| {
+            junoclaw_mayo_verify::verify::<Mayo2>(
+                checked_message,
+                signature,
+                &compact_keys[signer_index],
+            )
+            .unwrap_or(false)
+        };
+
+        // A batch mixing valid, tampered, wrong-signer and out-of-range entries.
+        let batch: Vec<(usize, &[u8; MAYO_SIG_BYTES])> = vec![
+            (0, &signatures[0]),
+            (1, &signatures[1]),
+            (2, &tampered),
+            (3, &signatures[4]),
+            (4, &signatures[4]),
+            (9, &signatures[0]),
+        ];
+        let expected: Vec<bool> = batch
+            .iter()
+            .map(|(signer_index, signature)| {
+                *signer_index < compact_keys.len() && plain(*signer_index, &message, signature)
+            })
+            .collect();
+        assert_eq!(expected, vec![true, true, false, false, true, false]);
+        // First pass verifies in full; second pass answers the valid ones
+        // from the memo. Verdicts must not move.
+        assert_eq!(verifier.verify_many(&message, &batch), expected);
+        assert_eq!(verifier.verify_many(&message, &batch), expected);
+        for ((signer_index, signature), verdict) in batch.iter().zip(&expected) {
+            assert_eq!(verifier.verify(*signer_index, &message, signature), *verdict);
+        }
+
+        // A remembered signature says nothing about another message or signer.
+        assert!(!verifier.verify(0, &other_message, &signatures[0]));
+        assert!(!plain(0, &other_message, &signatures[0]));
+        assert!(!verifier.verify(1, &message, &signatures[0]));
+    }
+
+    #[test]
+    fn verified_signatures_forget_oldest_first() {
+        let mut verified = VerifiedSignatures::new(2);
+        verified.remember([1u8; 32]);
+        verified.remember([2u8; 32]);
+        verified.remember([1u8; 32]);
+        verified.remember([3u8; 32]);
+        assert!(!verified.contains(&[1u8; 32]));
+        assert!(verified.contains(&[2u8; 32]));
+        assert!(verified.contains(&[3u8; 32]));
     }
 
     #[test]

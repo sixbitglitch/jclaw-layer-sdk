@@ -27,7 +27,7 @@ pub mod verify;
 
 pub use error::{Error, Result};
 pub use params::{Mayo1, Mayo2, Mayo3, Mayo5, ParameterSet};
-pub use verify::verify;
+pub use verify::{verify, ExpandedPublicKey};
 
 #[cfg(test)]
 mod tests {
@@ -40,6 +40,95 @@ mod tests {
         let pk = [0u8; Mayo2::PK_BYTES];
         assert!(!verify::<Mayo2>(msg, &sig, &pk).unwrap());
     }
+
+    /// The expanded-key path must agree with `verify` on garbage as well as
+    /// on real signatures (see `expanded_key_agrees_with_verify_*`).
+    #[test]
+    fn expanded_key_rejects_garbage_and_bad_lengths() {
+        let message = b"test";
+        let signature = [0u8; Mayo2::SIG_BYTES];
+        let compact_key = [0u8; Mayo2::PK_BYTES];
+        let expanded_key = ExpandedPublicKey::<Mayo2>::expand(&compact_key).unwrap();
+        assert!(!expanded_key.verify(message, &signature).unwrap());
+        assert_eq!(
+            expanded_key.verify(message, &signature[1..]).unwrap_err(),
+            Error::InvalidLength {
+                expected: Mayo2::SIG_BYTES,
+                actual: Mayo2::SIG_BYTES - 1,
+            }
+        );
+        assert!(ExpandedPublicKey::<Mayo2>::expand(&compact_key[1..]).is_err());
+    }
+
+    /// For every parameter set: real signatures from the C implementation
+    /// under several keys, then the same signatures with each of a spread of
+    /// single bits flipped, a tampered message, and the signature checked
+    /// under a different key. `verify` and `ExpandedPublicKey::verify` must
+    /// return the same answer every time.
+    #[cfg(feature = "test-c")]
+    macro_rules! expanded_key_agreement_test {
+        ($name:ident, $p:ty, $c:ty) => {
+            #[test]
+            fn $name() {
+                use rand_chacha::ChaCha20Rng;
+                use rand_core::SeedableRng;
+
+                let mut rng = ChaCha20Rng::from_seed([7; 32]);
+                let mut previous_expanded_key: Option<ExpandedPublicKey<$p>> = None;
+                let mut accepted_count = 0usize;
+                let mut rejected_count = 0usize;
+
+                for key_number in 0..4u8 {
+                    let (compact_key, secret_key) =
+                        sriracha_mayo::SecretKey::<$c>::random(&mut rng).unwrap();
+                    let compact_key: &[u8] = compact_key.as_ref();
+                    let expanded_key = ExpandedPublicKey::<$p>::expand(compact_key).unwrap();
+
+                    for message_number in 0..3u8 {
+                        let message = [key_number, message_number, 0xA5, 0x5A];
+                        let signature = secret_key.sign(&message).unwrap();
+                        let signature: &[u8] = signature.as_ref();
+
+                        let mut check = |message: &[u8], signature: &[u8]| {
+                            let reference = verify::<$p>(message, signature, compact_key).unwrap();
+                            let expanded = expanded_key.verify(message, signature).unwrap();
+                            assert_eq!(expanded, reference, "expanded-key verify disagrees");
+                            if reference {
+                                accepted_count += 1;
+                            } else {
+                                rejected_count += 1;
+                            }
+                            reference
+                        };
+
+                        assert!(check(&message, signature), "valid signature rejected");
+                        assert!(!check(b"tampered", signature));
+                        for bit_number in (0..signature.len() * 8).step_by(97) {
+                            let mut tampered = signature.to_vec();
+                            tampered[bit_number / 8] ^= 1 << (bit_number % 8);
+                            check(&message, &tampered);
+                        }
+
+                        if let Some(other_key) = &previous_expanded_key {
+                            assert!(!other_key.verify(&message, signature).unwrap());
+                        }
+                    }
+                    previous_expanded_key = Some(expanded_key);
+                }
+                assert_eq!(accepted_count, 12);
+                assert!(rejected_count > 12);
+            }
+        };
+    }
+
+    #[cfg(feature = "test-c")]
+    expanded_key_agreement_test!(expanded_key_agrees_with_verify_mayo1, Mayo1, sriracha_mayo::Mayo1);
+    #[cfg(feature = "test-c")]
+    expanded_key_agreement_test!(expanded_key_agrees_with_verify_mayo2, Mayo2, sriracha_mayo::Mayo2);
+    #[cfg(feature = "test-c")]
+    expanded_key_agreement_test!(expanded_key_agrees_with_verify_mayo3, Mayo3, sriracha_mayo::Mayo3);
+    #[cfg(feature = "test-c")]
+    expanded_key_agreement_test!(expanded_key_agrees_with_verify_mayo5, Mayo5, sriracha_mayo::Mayo5);
 
     /// Cross-check harness against the reference C implementation
     /// (sriracha-mayo). Generates a keypair with the C crate, signs a message,

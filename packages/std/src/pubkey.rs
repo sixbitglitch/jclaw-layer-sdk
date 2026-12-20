@@ -8,6 +8,51 @@ use cosmwasm_std::Binary;
 
 use crate::{AccountId, AccountIdError, TxError};
 
+/// Process-wide, bounded memo of signature checks that succeeded.
+mod verified_signatures {
+    use std::collections::{HashSet, VecDeque};
+    use std::sync::{Mutex, OnceLock};
+
+    /// Entries kept; the oldest is dropped first. 32 bytes each.
+    const CAPACITY: usize = 16_384;
+
+    struct Memo {
+        known: HashSet<[u8; 32]>,
+        order: VecDeque<[u8; 32]>,
+    }
+
+    fn memo() -> &'static Mutex<Memo> {
+        static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
+        MEMO.get_or_init(|| {
+            Mutex::new(Memo {
+                known: HashSet::new(),
+                order: VecDeque::new(),
+            })
+        })
+    }
+
+    pub(super) fn contains(check_id: &[u8; 32]) -> bool {
+        memo()
+            .lock()
+            .map(|memo| memo.known.contains(check_id))
+            .unwrap_or(false)
+    }
+
+    pub(super) fn remember(check_id: [u8; 32]) {
+        let Ok(mut memo) = memo().lock() else {
+            return;
+        };
+        if memo.known.insert(check_id) {
+            memo.order.push_back(check_id);
+        }
+        while memo.order.len() > CAPACITY {
+            if let Some(oldest) = memo.order.pop_front() {
+                memo.known.remove(&oldest);
+            }
+        }
+    }
+}
+
 /// Type URL for the hybrid secp256k1+MAYO pubkey when embedded in a Cosmos
 /// `Any` (SignerInfo.public_key). The `value` is NOT protobuf — it is the
 /// canonical wire encoding produced by `PubKey::to_hybrid_any_bytes`:
@@ -141,8 +186,64 @@ impl PubKey {
         Binary::from(out)
     }
 
+    /// Checks `signature` over `message_hash` for this key.
+    ///
+    /// A transaction's signature is checked at admission, again on every
+    /// mempool recheck after each block, and again at execution. The verdict
+    /// is a pure function of (key, message hash, signature), so a triple
+    /// that verified once is remembered and answered with one SHA-256
+    /// instead of a secp256k1 or MAYO verification. Only successes are
+    /// remembered; anything else takes the full check, so accept/reject is
+    /// exactly what the full check alone would give.
     pub fn validate_signature(&self, message_hash: &[u8], signature: &[u8]) -> Result<(), TxError> {
         let _span = debug_span!("validate_signature").entered();
+        let check_id = self.signature_check_id(message_hash, signature);
+        if verified_signatures::contains(&check_id) {
+            return Ok(());
+        }
+        self.validate_signature_uncached(message_hash, signature)?;
+        verified_signatures::remember(check_id);
+        Ok(())
+    }
+
+    /// Identifies one (key, message hash, signature) triple. Every field is
+    /// length-prefixed and the key kind is tagged, so distinct triples
+    /// cannot produce the same preimage.
+    fn signature_check_id(&self, message_hash: &[u8], signature: &[u8]) -> [u8; 32] {
+        fn absorb(hasher: &mut Sha256, field: &[u8]) {
+            hasher.update((field.len() as u64).to_le_bytes());
+            hasher.update(field);
+        }
+        let mut hasher = Sha256::new();
+        match self {
+            PubKey::Secp256k1(pk) => {
+                hasher.update([0u8]);
+                absorb(&mut hasher, pk.as_slice());
+            }
+            PubKey::HybridSecp256k1Mayo {
+                secp256k1,
+                mayo_variant,
+                mayo_pk,
+            } => {
+                hasher.update([1u8, *mayo_variant as u8]);
+                absorb(&mut hasher, secp256k1.as_slice());
+                absorb(&mut hasher, mayo_pk.as_slice());
+            }
+            PubKey::Ed25519(pk) => {
+                hasher.update([2u8]);
+                absorb(&mut hasher, pk.as_slice());
+            }
+        }
+        absorb(&mut hasher, message_hash);
+        absorb(&mut hasher, signature);
+        hasher.finalize().into()
+    }
+
+    fn validate_signature_uncached(
+        &self,
+        message_hash: &[u8],
+        signature: &[u8],
+    ) -> Result<(), TxError> {
         match self {
             PubKey::Secp256k1(pk) => {
                 if !secp256k1_verify(message_hash, signature, pk.as_slice())

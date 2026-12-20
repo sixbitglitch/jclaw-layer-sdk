@@ -78,8 +78,13 @@ impl Drop for ExternalQueryScope {
 pub struct VmCache {
     cache: Cache<VmApi, VmStore, VmQuerier>,
     /// Checksums that have passed the full check in `ensure_cached` in this
-    /// process. Read only on the external-query fast path.
+    /// process. Read only on the fast paths.
     warm: std::sync::RwLock<HashSet<[u8; 32]>>,
+    /// Checksums whose `wasm/code_bytes` blob is known to be in COMMITTED
+    /// state. Filled by the app from committed blocks and from its scan of
+    /// committed state, never from a transaction's own uncommitted view, and
+    /// cleared whenever committed state is replaced wholesale.
+    committed: std::sync::RwLock<HashSet<[u8; 32]>>,
 }
 
 impl fmt::Debug for VmCache {
@@ -98,7 +103,11 @@ impl VmCache {
             Size::mebi(DEFAULT_INSTANCE_MB),
         );
         let cache = unsafe { Cache::new(cache_options).unwrap() };
-        VmCache { cache, warm: std::sync::RwLock::new(HashSet::new()) }
+        VmCache {
+            cache,
+            warm: std::sync::RwLock::new(HashSet::new()),
+            committed: std::sync::RwLock::new(HashSet::new()),
+        }
     }
 
     pub fn store_code(&self, wasm: &[u8]) -> Result<(Checksum, AnalysisReport), VmError> {
@@ -128,21 +137,62 @@ impl VmCache {
         // Require the committed blob first — never depend on node-local cache
         // state alone, or warm/cold nodes disagree on tx outcome.
 
-        // Read-only external queries skip the check below once it has passed
-        // for this checksum in this process: loading the blob and re-hashing
-        // the cached wasm dominated query time. Transactions, check_tx and
-        // simulations always run the full check.
+        // The full check loads the whole blob from state (a JSON integer
+        // array several times the wasm's size) and re-hashes the cached file,
+        // on every contract call. It is skipped only when its outcome is
+        // already known to be `Ok` — see `on_fast_path`.
         if self.on_fast_path(checksum) {
             return Ok(());
         }
         self.full_check(storage, checksum)
     }
 
-    /// True when this call may skip the full check: an external query for a
-    /// checksum that has already passed it in this process.
+    /// True when this call may skip the full check.
+    ///
+    /// The full check answers two questions: is the blob in the state this
+    /// call sees (consensus-relevant — absent must fail on every node), and
+    /// is the node-local cache usable (node-local — repaired from the blob).
+    ///
+    /// * `warm`: the cache passed the full check in this process.
+    /// * Blob presence: nothing ever deletes a `code_bytes` entry, so a blob
+    ///   in committed state is in every view layered on it. `committed`
+    ///   records exactly those. External queries only ever read committed
+    ///   state and keep their earlier rule (`warm` alone).
+    ///
+    /// A checksum seen only in an uncommitted view (a StoreCode earlier in
+    /// the same block, a simulation, check_tx) is not in `committed`, so it
+    /// takes the full check. If the cache turns out damaged after all,
+    /// callers retry through the full check (`get_instance` failure path).
     fn on_fast_path(&self, checksum: &Checksum) -> bool {
-        EXTERNAL_QUERY.with(|flag| flag.get())
-            && <[u8; 32]>::try_from(checksum.as_slice()).is_ok_and(|key| self.is_warm(&key))
+        <[u8; 32]>::try_from(checksum.as_slice()).is_ok_and(|key| {
+            self.is_warm(&key)
+                && (EXTERNAL_QUERY.with(|flag| flag.get()) || self.is_committed(&key))
+        })
+    }
+
+    fn is_committed(&self, key: &[u8; 32]) -> bool {
+        self.committed
+            .read()
+            .map(|committed| committed.contains(key))
+            .unwrap_or(false)
+    }
+
+    /// Record that the blob for `checksum` is in committed state.
+    pub(crate) fn note_code_committed(&self, checksum: [u8; 32]) {
+        if self.is_committed(&checksum) {
+            return;
+        }
+        if let Ok(mut committed) = self.committed.write() {
+            committed.insert(checksum);
+        }
+    }
+
+    /// Forget every committed-blob record: committed state is being replaced
+    /// (reload, genesis, snapshot import).
+    pub(crate) fn forget_committed_code(&self) {
+        if let Ok(mut committed) = self.committed.write() {
+            committed.clear();
+        }
     }
 
     fn full_check(
@@ -218,6 +268,7 @@ impl VmCache {
     ) {
         // Hydrate from committed state if the node-local cache is cold
         // (e.g. after state-sync). Deterministic across nodes.
+        let fast_path = self.on_fast_path(checksum);
         if let Err(e) = self.ensure_cached(global_storage.as_ref(), checksum) {
             return (Err(e), 0);
         }
@@ -234,6 +285,21 @@ impl VmCache {
 
         let mut instance = match self.cache.get_instance(checksum, backend, options) {
             Ok(i) => i,
+            // The fast path trusted the node-local cache. If the code will not load,
+            // run the check that was skipped (it rehydrates from state) and try once
+            // more, so the call ends as it would have without the fast path.
+            Err(_) if fast_path => {
+                if let Err(e) = self.full_check(query, checksum) {
+                    return (Err(e), 0);
+                }
+                // SAFETY: as above
+                let backend =
+                    unsafe { make_backend(sm, &mut working, query, meter, &env.block) };
+                match self.cache.get_instance(checksum, backend, options) {
+                    Ok(i) => i,
+                    Err(e) => return (Err(e), 0),
+                }
+            }
             // No gas used yet
             Err(e) => return (Err(e), 0),
         };
@@ -276,6 +342,7 @@ impl VmCache {
     ) {
         // Hydrate from committed state if the node-local cache is cold
         // (e.g. after state-sync). Deterministic across nodes.
+        let fast_path = self.on_fast_path(checksum);
         if let Err(e) = self.ensure_cached(global_storage.as_ref(), checksum) {
             return (Err(e), 0);
         }
@@ -292,6 +359,21 @@ impl VmCache {
 
         let mut instance = match self.cache.get_instance(checksum, backend, options) {
             Ok(i) => i,
+            // The fast path trusted the node-local cache. If the code will not load,
+            // run the check that was skipped (it rehydrates from state) and try once
+            // more, so the call ends as it would have without the fast path.
+            Err(_) if fast_path => {
+                if let Err(e) = self.full_check(query, checksum) {
+                    return (Err(e), 0);
+                }
+                // SAFETY: as above
+                let backend =
+                    unsafe { make_backend(sm, &mut working, query, meter, &env.block) };
+                match self.cache.get_instance(checksum, backend, options) {
+                    Ok(i) => i,
+                    Err(e) => return (Err(e), 0),
+                }
+            }
             // No gas used yet
             Err(e) => return (Err(e), 0),
         };
@@ -333,6 +415,7 @@ impl VmCache {
     ) {
         // Hydrate from committed state if the node-local cache is cold
         // (e.g. after state-sync). Deterministic across nodes.
+        let fast_path = self.on_fast_path(checksum);
         if let Err(e) = self.ensure_cached(global_storage.as_ref(), checksum) {
             return (Err(e), 0);
         }
@@ -349,6 +432,21 @@ impl VmCache {
 
         let mut instance = match self.cache.get_instance(checksum, backend, options) {
             Ok(i) => i,
+            // The fast path trusted the node-local cache. If the code will not load,
+            // run the check that was skipped (it rehydrates from state) and try once
+            // more, so the call ends as it would have without the fast path.
+            Err(_) if fast_path => {
+                if let Err(e) = self.full_check(query, checksum) {
+                    return (Err(e), 0);
+                }
+                // SAFETY: as above
+                let backend =
+                    unsafe { make_backend(sm, &mut working, query, meter, &env.block) };
+                match self.cache.get_instance(checksum, backend, options) {
+                    Ok(i) => i,
+                    Err(e) => return (Err(e), 0),
+                }
+            }
             // No gas used yet
             Err(e) => return (Err(e), 0),
         };
@@ -390,6 +488,7 @@ impl VmCache {
     ) {
         // Hydrate from committed state if the node-local cache is cold
         // (e.g. after state-sync). Deterministic across nodes.
+        let fast_path = self.on_fast_path(checksum);
         if let Err(e) = self.ensure_cached(global_storage.as_ref(), checksum) {
             return (Err(e), 0);
         }
@@ -406,6 +505,21 @@ impl VmCache {
 
         let mut instance = match self.cache.get_instance(checksum, backend, options) {
             Ok(i) => i,
+            // The fast path trusted the node-local cache. If the code will not load,
+            // run the check that was skipped (it rehydrates from state) and try once
+            // more, so the call ends as it would have without the fast path.
+            Err(_) if fast_path => {
+                if let Err(e) = self.full_check(query, checksum) {
+                    return (Err(e), 0);
+                }
+                // SAFETY: as above
+                let backend =
+                    unsafe { make_backend(sm, &mut working, query, meter, &env.block) };
+                match self.cache.get_instance(checksum, backend, options) {
+                    Ok(i) => i,
+                    Err(e) => return (Err(e), 0),
+                }
+            }
             // No gas used yet
             Err(e) => return (Err(e), 0),
         };
@@ -447,6 +561,7 @@ impl VmCache {
     ) {
         // Hydrate from committed state if the node-local cache is cold
         // (e.g. after state-sync). Deterministic across nodes.
+        let fast_path = self.on_fast_path(checksum);
         if let Err(e) = self.ensure_cached(global_storage.as_ref(), checksum) {
             return (Err(e), 0);
         }
@@ -463,6 +578,21 @@ impl VmCache {
 
         let mut instance = match self.cache.get_instance(checksum, backend, options) {
             Ok(i) => i,
+            // The fast path trusted the node-local cache. If the code will not load,
+            // run the check that was skipped (it rehydrates from state) and try once
+            // more, so the call ends as it would have without the fast path.
+            Err(_) if fast_path => {
+                if let Err(e) = self.full_check(query, checksum) {
+                    return (Err(e), 0);
+                }
+                // SAFETY: as above
+                let backend =
+                    unsafe { make_backend(sm, &mut working, query, meter, &env.block) };
+                match self.cache.get_instance(checksum, backend, options) {
+                    Ok(i) => i,
+                    Err(e) => return (Err(e), 0),
+                }
+            }
             // No gas used yet
             Err(e) => return (Err(e), 0),
         };
@@ -648,6 +778,87 @@ mod tests {
         // The contract was never instantiated, so it answers with its own error;
         // what matters is that the code loaded.
         assert!(res.is_ok(), "{res:?}");
+    }
+
+    #[test]
+    fn committed_code_skips_the_check_for_transactions() {
+        let path = "/tmp/slay3r/test-committed-fast-path";
+        let _ = std::fs::remove_dir_all(path);
+        std::fs::create_dir_all(path).unwrap();
+
+        let vm = VmCache::init(path);
+        let (checksum, _) = vm.store_code(CW20_BASE).unwrap();
+        let checksum_bytes = <[u8; 32]>::try_from(checksum.as_slice()).unwrap();
+        let with_code = MemoryStore::new();
+        let mut writer = with_code.writer();
+        commit_code(&mut writer, &checksum, CW20_BASE);
+
+        // The bucket's raw key is recognised as a code blob key.
+        let raw_keys: Vec<Vec<u8>> = writer
+            .range(&GasMeter::infinite(), None, None, Order::Ascending)
+            .unwrap()
+            .map(|entry| entry.unwrap().0)
+            .collect();
+        assert_eq!(
+            crate::wasm::Wasm::code_checksums_among(raw_keys.iter().map(Vec::as_slice)),
+            vec![checksum_bytes]
+        );
+        assert!(crate::wasm::Wasm::code_checksums_among([&b"wasm/other"[..]]).is_empty());
+
+        // Known committed but not yet checked in this process: full check.
+        vm.note_code_committed(checksum_bytes);
+        assert!(!vm.on_fast_path(&checksum));
+        // Checked but not known committed: full check.
+        vm.forget_committed_code();
+        vm.ensure_cached(&writer, &checksum).unwrap();
+        assert!(!vm.on_fast_path(&checksum));
+        // Both: the check is skipped.
+        vm.note_code_committed(checksum_bytes);
+        assert!(vm.on_fast_path(&checksum));
+        // Committed state replaced: back to the full check.
+        vm.forget_committed_code();
+        assert!(!vm.on_fast_path(&checksum));
+    }
+
+    #[test]
+    fn committed_fast_path_recovers_from_a_damaged_cache() {
+        let path = "/tmp/slay3r/test-committed-fast-path-recovers";
+        let _ = std::fs::remove_dir_all(path);
+        std::fs::create_dir_all(path).unwrap();
+
+        let checksum = VmCache::init(path).store_code(CW20_BASE).unwrap().0;
+        let store = MemoryStore::new();
+        let mut writer = store.writer();
+        commit_code(&mut writer, &checksum, CW20_BASE);
+
+        // A second cache on the same directory: nothing compiled in memory yet.
+        let vm = VmCache::init(path);
+        vm.ensure_cached(&writer, &checksum).unwrap();
+        vm.note_code_committed(<[u8; 32]>::try_from(checksum.as_slice()).unwrap());
+        assert!(vm.on_fast_path(&checksum));
+
+        // Damage the node-local cache: the wasm file and the compiled modules go.
+        std::fs::remove_dir_all(path).unwrap();
+        std::fs::create_dir_all(path).unwrap();
+
+        let env = mock_env();
+        let sender = AccountId::unchecked("Sillyness");
+        let contract = AccountId::unchecked("My first cw20");
+        let info = mock_info(&sender.to_string(), &[]);
+        let meter = GasMeter::infinite();
+        let sm = StateMachine::new(&AppConfig::new(path));
+        let msg = to_json_vec(&cw20_base::msg::InstantiateMsg {
+            name: "slayer".to_string(),
+            symbol: "SLAY".to_string(),
+            decimals: 6,
+            initial_balances: vec![],
+            mint: None,
+            marketing: None,
+        })
+        .unwrap();
+        let (res, _) =
+            vm.instantiate(&checksum, &env, &info, &msg, &mut writer, &contract, &meter, &sm);
+        res.unwrap().unwrap();
     }
 
     #[test]
