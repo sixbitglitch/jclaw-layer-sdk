@@ -442,3 +442,20 @@ ancestor" (that invariant is what saved the chain on Oct-21).
     (`layer-sdk` branch `commonware`). Untracked `dist/` binaries and
     ceremony scratch were the only losses — all had live copies on
     operator hosts or were rebuildable.
+
+## Engineering claims must be checkable (2026-12-20)
+
+18. **Every engineering claim carries its evidence.** In reviews, audits,
+    replies, commit messages and docs, a statement about cost, speed,
+    scaling or behaviour must come with at least one of:
+    - a file and line at a named commit;
+    - a log count over a stated window (which host, which lines, how long);
+    - a measurement, with the machine, build profile and state size stated,
+      and a command that reproduces it.
+19. **A log line at today's state size is not evidence of scaling.** A
+    scaling claim needs the code path (file:line) or measurements at more
+    than one size.
+20. **Anything else is labelled.** A figure that is inferred from code or
+    estimated is marked "inferred" or "guess"; a path that was not run is
+    marked "not measured". Unlabelled claims with no evidence are treated
+    as unverified, whoever or whatever wrote them.

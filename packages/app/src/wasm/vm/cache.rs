@@ -861,6 +861,45 @@ mod tests {
         res.unwrap().unwrap();
     }
 
+    /// Measurement, not a pass/fail test: what the per-call code check costs
+    /// when it runs in full (the r22 behaviour for every execute) against
+    /// the committed-code fast path.
+    ///
+    ///   cargo test --release -p layer-app --lib -- --ignored --nocapture measure_wasm
+    #[test]
+    #[ignore]
+    fn measure_wasm_code_check_full_versus_fast_path() {
+        let path = "/tmp/slay3r/measure-wasm-code-check";
+        let _ = std::fs::remove_dir_all(path);
+        std::fs::create_dir_all(path).unwrap();
+
+        let vm = VmCache::init(path);
+        let (checksum, _) = vm.store_code(CW20_BASE).unwrap();
+        let store = MemoryStore::new();
+        let mut writer = store.writer();
+        commit_code(&mut writer, &checksum, CW20_BASE);
+        let rounds = 200u32;
+
+        vm.full_check(&writer, &checksum).unwrap();
+        let started = std::time::Instant::now();
+        for _ in 0..rounds {
+            vm.full_check(&writer, &checksum).unwrap();
+        }
+        let full_each = started.elapsed() / rounds;
+
+        vm.note_code_committed(<[u8; 32]>::try_from(checksum.as_slice()).unwrap());
+        assert!(vm.on_fast_path(&checksum));
+        let started = std::time::Instant::now();
+        for _ in 0..rounds {
+            vm.ensure_cached(&writer, &checksum).unwrap();
+        }
+        let fast_each = started.elapsed() / rounds;
+
+        println!("MEASURE wasm blob size: {} bytes", CW20_BASE.len());
+        println!("MEASURE code check, full (r22, every execute): {full_each:?} per call");
+        println!("MEASURE code check, committed fast path:       {fast_each:?} per call");
+    }
+
     #[test]
     fn can_instatiate() {
         let path = "/tmp/slay3r/test-can-instantiate";

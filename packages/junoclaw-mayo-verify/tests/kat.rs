@@ -15,7 +15,7 @@
 //! verifier must never accept garbage, even bit-adjacent garbage.
 
 use hex::decode;
-use junoclaw_mayo_verify::{verify, Mayo1, Mayo2, Mayo3, Mayo5, ParameterSet};
+use junoclaw_mayo_verify::{verify, ExpandedPublicKey, Mayo1, Mayo2, Mayo3, Mayo5, ParameterSet};
 use sha2::{Digest, Sha256};
 
 struct Kat {
@@ -132,4 +132,35 @@ fn kat_mayo3() {
 #[test]
 fn kat_mayo5() {
     run_kat::<Mayo5>(include_str!("vectors/mayo5.txt"));
+}
+
+/// Measurement, not a pass/fail test: MAYO2 verification against the compact
+/// public key (expanded on every call) versus a key expanded once.
+///
+///   cargo test --release -p junoclaw-mayo-verify --test kat -- --ignored --nocapture measure_
+#[test]
+#[ignore]
+fn measure_mayo2_verify_compact_vs_expanded() {
+    let kat = parse_kat(include_str!("vectors/mayo2.txt"));
+    let rounds = 2_000u32;
+
+    let started = std::time::Instant::now();
+    for _ in 0..rounds {
+        assert!(verify::<Mayo2>(&kat.msg, &kat.sig, &kat.pk).unwrap());
+    }
+    let compact_each = started.elapsed() / rounds;
+
+    let started = std::time::Instant::now();
+    let expanded = ExpandedPublicKey::<Mayo2>::expand(&kat.pk).unwrap();
+    let expand_once = started.elapsed();
+
+    let started = std::time::Instant::now();
+    for _ in 0..rounds {
+        assert!(expanded.verify(&kat.msg, &kat.sig).unwrap());
+    }
+    let expanded_each = started.elapsed() / rounds;
+
+    println!("MEASURE mayo2 verify, compact key (r22 path): {compact_each:?} per signature");
+    println!("MEASURE mayo2 verify, expanded key:           {expanded_each:?} per signature");
+    println!("MEASURE mayo2 key expansion, once:            {expand_once:?}");
 }

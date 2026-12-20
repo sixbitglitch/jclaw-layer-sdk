@@ -920,4 +920,237 @@ mod tests {
         assert_eq!(tree.install(stale_update).unwrap_err(), StaleUpdate);
         assert_eq!(tree.levels, levels_before, "a refused update must not change the tree");
     }
+
+    // ---------------------------------------------------------------
+    // Measurements (ignored by default). Not pass/fail tests: they print
+    // the numbers quoted in reviews, so those numbers can be re-run.
+    //
+    //   cargo test --release -p layer-app --lib -- --ignored --nocapture measure_state_root
+    // ---------------------------------------------------------------
+
+    /// Bytes currently allocated by the test binary, for sizing structures.
+    struct CountingAllocator;
+
+    static ALLOCATED_BYTES: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    static PEAK_ALLOCATED_BYTES: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            use std::sync::atomic::Ordering;
+            let now = ALLOCATED_BYTES.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+            PEAK_ALLOCATED_BYTES.fetch_max(now, Ordering::Relaxed);
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: std::alloc::Layout) {
+            ALLOCATED_BYTES.fetch_sub(layout.size(), std::sync::atomic::Ordering::Relaxed);
+            unsafe { std::alloc::System.dealloc(pointer, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING_ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    fn allocated_bytes() -> usize {
+        ALLOCATED_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn reset_peak() {
+        PEAK_ALLOCATED_BYTES.store(allocated_bytes(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn peak_bytes() -> usize {
+        PEAK_ALLOCATED_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `root_with_pending` exactly as `packages/app/src/app.rs` had it at
+    /// commit 8fa2b92 (lines 1401-1434): the r22 per-block root.
+    fn r22_root_with_pending(
+        index: &BTreeMap<Vec<u8>, Hash>,
+        pending: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> Hash {
+        let mut leaves: Vec<Hash> = Vec::with_capacity(index.len() + pending.len());
+        let mut pending_iter = pending.iter().peekable();
+        for (key, leaf) in index {
+            while let Some((pk, op)) = pending_iter.peek() {
+                if **pk < *key {
+                    if let Some(v) = op {
+                        leaves.push(leaf_hash(pk, v));
+                    }
+                    pending_iter.next();
+                } else {
+                    break;
+                }
+            }
+            match pending_iter.peek() {
+                Some((pk, op)) if **pk == *key => {
+                    if let Some(v) = op {
+                        leaves.push(leaf_hash(pk, v));
+                    }
+                    pending_iter.next();
+                }
+                _ => leaves.push(*leaf),
+            }
+        }
+        for (pk, op) in pending_iter {
+            if let Some(v) = op {
+                leaves.push(leaf_hash(pk, v));
+            }
+        }
+        merkle_root(&leaves)
+    }
+
+    /// A 40-byte key, the size of a typical bank balance key.
+    fn measured_key(number: u64) -> Vec<u8> {
+        format!("bank/balances/account/{number:018}").into_bytes()
+    }
+
+    fn median(mut samples: Vec<std::time::Duration>) -> std::time::Duration {
+        samples.sort();
+        samples[samples.len() / 2]
+    }
+
+    fn megabytes(bytes: usize) -> f64 {
+        bytes as f64 / (1024.0 * 1024.0)
+    }
+
+    fn measure_state_root_at(key_count: u64) {
+        const SAMPLES: usize = 5;
+        const UPDATED_KEYS_PER_BLOCK: u64 = 20;
+        let value = [7u8; 16];
+
+        // --- r22 structure: key -> leaf hash map ---
+        let before = allocated_bytes();
+        let index: BTreeMap<Vec<u8>, Hash> = (0..key_count)
+            .map(|number| {
+                let key = measured_key(number * 2);
+                let leaf = leaf_hash(&key, &value);
+                (key, leaf)
+            })
+            .collect();
+        let index_bytes = allocated_bytes() - before;
+
+        // A block that rewrites 20 existing keys spread over the key space.
+        let update_block: BTreeMap<Vec<u8>, Option<Vec<u8>>> = (0..UPDATED_KEYS_PER_BLOCK)
+            .map(|step| {
+                let number = (step * (key_count / UPDATED_KEYS_PER_BLOCK)) * 2;
+                (measured_key(number), Some(vec![9u8; 16]))
+            })
+            .collect();
+        // The same block plus one new key at the very front of the key order
+        // (the worst place: every leaf shifts).
+        let mut insert_block = update_block.clone();
+        insert_block.insert(b"aaa/first".to_vec(), Some(vec![1u8; 16]));
+
+        reset_peak();
+        let baseline = allocated_bytes();
+        let mut r22_root = [0u8; 32];
+        let r22_update = median(
+            (0..SAMPLES)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    r22_root = r22_root_with_pending(&index, &update_block);
+                    started.elapsed()
+                })
+                .collect(),
+        );
+        let r22_transient_bytes = peak_bytes() - baseline;
+        let mut r22_insert_root = [0u8; 32];
+        let r22_insert = median(
+            (0..SAMPLES)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    r22_insert_root = r22_root_with_pending(&index, &insert_block);
+                    started.elapsed()
+                })
+                .collect(),
+        );
+
+        // r22 proof: path extraction over the full leaf list. (r22 also
+        // re-reads and re-hashes every value from storage first; that part
+        // is not included here, so this understates the r22 cost.)
+        let leaves: Vec<Hash> = index.values().copied().collect();
+        let proof_position = (key_count / 2) as usize;
+        let started = std::time::Instant::now();
+        let r22_path = merkle_path(&leaves, proof_position);
+        let r22_proof = started.elapsed();
+        drop(leaves);
+
+        // --- stored tree ---
+        let entries: Vec<(Vec<u8>, Hash)> =
+            index.iter().map(|(key, leaf)| (key.clone(), *leaf)).collect();
+        drop(index);
+        let before = allocated_bytes();
+        let started = std::time::Instant::now();
+        let tree = StateTree::from_sorted_entries(entries).unwrap();
+        let tree_build = started.elapsed();
+        // `entries` was moved in: its key bytes are now owned by the tree, so
+        // add them back to what the tree holds.
+        let tree_bytes = allocated_bytes() + key_count as usize * (40 + 32 + 24) - before;
+
+        reset_peak();
+        let baseline = allocated_bytes();
+        let mut tree_root = [0u8; 32];
+        let tree_update = median(
+            (0..SAMPLES)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    tree_root = tree.prepare(&update_block).root();
+                    started.elapsed()
+                })
+                .collect(),
+        );
+        let mut tree_insert_root = [0u8; 32];
+        let tree_insert = median(
+            (0..SAMPLES)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    tree_insert_root = tree.prepare(&insert_block).root();
+                    started.elapsed()
+                })
+                .collect(),
+        );
+        let tree_transient_bytes = peak_bytes() - baseline;
+
+        let proof_key = measured_key(proof_position as u64 * 2);
+        let started = std::time::Instant::now();
+        let tree_proof = tree.proof(&proof_key).unwrap();
+        let tree_proof_time = started.elapsed();
+
+        assert_eq!(tree_root, r22_root);
+        assert_eq!(tree_insert_root, r22_insert_root);
+        assert_eq!(tree_proof.siblings, r22_path);
+
+        println!("MEASURE keys={key_count}");
+        println!("MEASURE   root, block rewriting 20 keys:      r22 {r22_update:?}   tree {tree_update:?}");
+        println!("MEASURE   root, same block + 1 key at front:  r22 {r22_insert:?}   tree {tree_insert:?}");
+        println!("MEASURE   proof for one key (path only):      r22 {r22_proof:?}   tree {tree_proof_time:?}");
+        println!(
+            "MEASURE   held in memory:                     r22 {:.1} MiB ({} B/key)   tree {:.1} MiB ({} B/key)",
+            megabytes(index_bytes),
+            index_bytes / key_count as usize,
+            megabytes(tree_bytes),
+            tree_bytes / key_count as usize,
+        );
+        println!(
+            "MEASURE   extra memory while computing:       r22 {:.1} MiB   tree {:.1} MiB (front insert)",
+            megabytes(r22_transient_bytes),
+            megabytes(tree_transient_bytes),
+        );
+        println!("MEASURE   tree build from sorted leaves:      {tree_build:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn measure_state_root_r22_versus_tree() {
+        println!(
+            "MEASURE hashing threads: {}",
+            hashing_worker_count()
+        );
+        for key_count in [10_000u64, 100_000, 1_000_000, 4_000_000] {
+            measure_state_root_at(key_count);
+        }
+    }
 }
