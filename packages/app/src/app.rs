@@ -2081,6 +2081,72 @@ mod tests {
         transaction_workflow(storage);
     }
 
+    /// Measurement, not a pass/fail test: what the per-block root cost was
+    /// before RC17 (`state_root_over`: read every key and value from
+    /// storage, hash every leaf, hash the tree) against what RC17 left
+    /// (copy every cached leaf hash, hash the tree), on RocksDB.
+    ///
+    ///   cargo test --release -p layer-app -p slay3rd --features layer-app/rocksdb \
+    ///     -- --ignored --nocapture measure_pre_rc17
+    #[cfg(feature = "rocksdb")]
+    #[test]
+    #[ignore]
+    fn measure_pre_rc17_scan_versus_rc17_root() {
+        for key_count in [100_000u64, 1_000_000] {
+            let path = format!("/tmp/slay3r-measure-pre-rc17-{key_count}");
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            let store = layer_storage::RockStore::open(&path);
+            let meter = GasMeter::infinite();
+            let value = [7u8; 64];
+            let keys_per_commit = 50_000u64;
+            let mut next_key = 0u64;
+            while next_key < key_count {
+                let mut writer = store.writer();
+                for number in next_key..(next_key + keys_per_commit).min(key_count) {
+                    let key = format!("bank/balances/account/{number:018}");
+                    writer.set(&meter, key.as_bytes(), &value).unwrap();
+                }
+                writer.commit(&meter).unwrap();
+                next_key += keys_per_commit;
+            }
+
+            // Pre-RC17: the whole thing, every block.
+            let reader = store.reader();
+            let _warm = state_root_over(&reader).unwrap();
+            let started = std::time::Instant::now();
+            let scanned_root = state_root_over(&reader).unwrap();
+            let pre_rc17 = started.elapsed();
+
+            // Storage read + leaf hashing alone (what RC17 moved to startup).
+            let started = std::time::Instant::now();
+            let index: std::collections::BTreeMap<Vec<u8>, [u8; 32]> =
+                consensus_entries(&reader, &meter)
+                    .unwrap()
+                    .map(|entry| {
+                        let (key, value) = entry.unwrap();
+                        let leaf = leaf_hash(&key, &value);
+                        (key, leaf)
+                    })
+                    .collect();
+            let index_build = started.elapsed();
+            reader.abort();
+
+            // RC17 per block: copy every leaf hash out of the index, hash the tree.
+            let started = std::time::Instant::now();
+            let leaves: Vec<[u8; 32]> = index.values().copied().collect();
+            let rc17_root = merkle_root(&leaves);
+            let rc17 = started.elapsed();
+            assert_eq!(rc17_root, scanned_root);
+
+            println!("MEASURE keys={key_count} (RocksDB, 40-byte keys, 64-byte values)");
+            println!("MEASURE   pre-RC17 per-block root (scan + leaves + tree): {pre_rc17:?}");
+            println!("MEASURE   RC17 per-block root (cached leaves + tree):     {rc17:?}");
+            println!("MEASURE   RC17 one-time index build at startup:           {index_build:?}");
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+
     /// Everything storage holds, sidecars and the legacy app hash included.
     fn storage_dump<T: PersistentStorage + 'static>(app: &App<T>) -> Vec<(Vec<u8>, Vec<u8>)> {
         let meter = GasMeter::infinite();
