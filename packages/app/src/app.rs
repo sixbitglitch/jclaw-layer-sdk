@@ -148,7 +148,70 @@ pub struct App<T: PersistentStorage> {
     /// scan (KAT-tested).
     state_tree: Option<StateTree>,
 
+    /// Counts every change to committed consensus state made through this
+    /// `App` (block commits, genesis, reloads, snapshot imports). A staged
+    /// block is only usable while this still equals the value it was
+    /// executed against.
+    consensus_state_generation: u64,
+
+    /// The most recent block executed without committing, kept so that its
+    /// finalization can commit the recorded writes instead of executing the
+    /// block a second time. See `stage_finalize_block`.
+    staged_block: Option<StagedBlock>,
+
     data: Option<InnerData>,
+}
+
+/// One write the block's storage transaction received, in order.
+enum StorageOperation {
+    Set { key: Vec<u8>, value: Vec<u8> },
+    Remove { key: Vec<u8> },
+}
+
+/// A block that was executed against committed state but not committed.
+///
+/// Execution is a deterministic function of (committed consensus state,
+/// block), so while that state is unchanged, replaying `operations` into a
+/// fresh storage transaction produces exactly the transaction a second
+/// execution would have produced — same writes, same order.
+struct StagedBlock {
+    /// Caller's identity for the block (the consensus payload digest).
+    identity: [u8; 32],
+    /// `consensus_state_generation` the block was executed against.
+    state_generation: u64,
+    block: BlockInfo,
+    transaction_count: usize,
+    /// Every set/remove the storage transaction received, sidecars included.
+    operations: Vec<StorageOperation>,
+    /// Where in `operations` the consensus payload write belongs (it is
+    /// only known at finalization; a committing run writes it right after
+    /// `LAST_BLOCK`).
+    payload_position: usize,
+    tree_update: crate::state_tree::PendingUpdate,
+    stored_code: Vec<[u8; 32]>,
+    code_was_deleted: bool,
+    response: FinalizeBlockResponse<PulsarError>,
+}
+
+impl std::fmt::Debug for StagedBlock {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StagedBlock")
+            .field("height", &self.block.height)
+            .field("state_generation", &self.state_generation)
+            .field("operations", &self.operations.len())
+            .finish()
+    }
+}
+
+/// What `finalize_block_impl` does with the executed block.
+enum FinalizeMode {
+    /// Commit it.
+    Commit,
+    /// Drop it; only the response is wanted.
+    Simulate,
+    /// Do not commit, but keep the writes so finalization can commit them.
+    Stage { identity: [u8; 32] },
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +326,8 @@ impl<T: PersistentStorage + 'static> App<T> {
             logic,
             min_gas_price: None,
             state_tree: None,
+            consensus_state_generation: 0,
+            staged_block: None,
             data: None,
         }
     }
@@ -283,6 +348,7 @@ impl<T: PersistentStorage + 'static> App<T> {
         // Any (re)load supersedes whatever the tree was tracking.
         self.state_tree = None;
         self.logic.wasm.forget_committed_code();
+        self.consensus_state_changed();
         let meter = GasMeter::infinite();
         let (state, block) = {
             let reader = self.storage.reader();
@@ -379,6 +445,7 @@ impl<T: PersistentStorage + 'static> App<T> {
         // membership proofs work from height 1 onward.
         self.state_tree = None; // genesis writes bypassed the tracker
         self.logic.wasm.forget_committed_code();
+        self.consensus_state_changed();
         self.store_state_root()?;
 
         Ok(InitChainResponse {
@@ -665,7 +732,153 @@ impl<T: PersistentStorage + 'static> App<T> {
         full_block: Block,
         payload: Option<Vec<u8>>,
     ) -> PulsarResult<FinalizeBlockResponse<PulsarError>> {
-        self.finalize_block_impl(full_block, payload, true)
+        self.staged_block = None;
+        self.finalize_block_impl(full_block, payload, FinalizeMode::Commit)
+    }
+
+    /// Mark committed consensus state as changed: nothing staged against
+    /// the earlier state may be used any more.
+    fn consensus_state_changed(&mut self) {
+        self.consensus_state_generation = self.consensus_state_generation.wrapping_add(1);
+        self.staged_block = None;
+    }
+
+    /// `simulate_finalize_block` that also keeps the executed block, under
+    /// the caller's `identity` for it (the consensus payload digest), and
+    /// returns the post-block state root.
+    ///
+    /// Nothing is committed here. If the same block is later finalized
+    /// through `finalize_staged_block_with_payload` while committed state is
+    /// still what this ran against, its recorded writes are committed as-is
+    /// instead of executing the block again. Only the latest staged block is
+    /// kept.
+    pub fn stage_finalize_block(
+        &mut self,
+        full_block: Block,
+        identity: [u8; 32],
+    ) -> PulsarResult<[u8; 32]> {
+        self.staged_block = None;
+        let response =
+            self.finalize_block_impl(full_block, None, FinalizeMode::Stage { identity })?;
+        let root: [u8; 32] = response
+            .app_hash
+            .as_slice()
+            .try_into()
+            .map_err(|_| StdError::generic_err("state root is not 32 bytes"))?;
+        if let Some(staged) = self.staged_block.as_mut() {
+            staged.response = response;
+        }
+        Ok(root)
+    }
+
+    /// `finalize_block_with_payload` for a block the caller identifies as
+    /// `identity`. If that block was staged against the committed state that
+    /// is still current, its recorded writes are committed without executing
+    /// it again; in every other case the block is executed normally. The
+    /// committed bytes, the state root and the response are the same either
+    /// way. This is the only place a staged block reaches storage, and it is
+    /// only called for finalized blocks.
+    pub fn finalize_staged_block_with_payload(
+        &mut self,
+        full_block: Block,
+        payload: Option<Vec<u8>>,
+        identity: [u8; 32],
+    ) -> PulsarResult<FinalizeBlockResponse<PulsarError>> {
+        let usable = self.staged_block.as_ref().is_some_and(|staged| {
+            staged.identity == identity
+                && staged.state_generation == self.consensus_state_generation
+                && staged.block.height == full_block.height
+                && staged.block.time == full_block.time
+                && staged.transaction_count == full_block.txs.len()
+                && self.state_tree.is_some()
+        });
+        match self.staged_block.take() {
+            Some(staged) if usable => self.commit_staged_block(staged, payload),
+            _ => self.finalize_block_impl(full_block, payload, FinalizeMode::Commit),
+        }
+    }
+
+    /// Commit a staged block: replay its recorded writes, in their original
+    /// order, into a fresh storage transaction, with the payload write where
+    /// a committing run puts it.
+    fn commit_staged_block(
+        &mut self,
+        staged: StagedBlock,
+        payload: Option<Vec<u8>>,
+    ) -> PulsarResult<FinalizeBlockResponse<PulsarError>> {
+        let StagedBlock {
+            block,
+            operations,
+            payload_position,
+            tree_update,
+            stored_code,
+            code_was_deleted,
+            response,
+            ..
+        } = staged;
+        let meter = GasMeter::infinite();
+        let mut writer = self.storage.writer();
+        let mut payload = payload;
+        for (position, operation) in operations.into_iter().enumerate() {
+            if position == payload_position {
+                if let Some(bytes) = payload.take() {
+                    let key = format!("{}{}", BLOCK_PAYLOAD_KEY_PREFIX, block.height);
+                    Item::<Vec<u8>>::new(&key).save(&mut writer, &meter, &bytes)?;
+                }
+            }
+            match operation {
+                StorageOperation::Set { key, value } => writer.set(&meter, &key, &value)?,
+                StorageOperation::Remove { key } => writer.remove(&meter, &key)?,
+            }
+        }
+        if let Some(bytes) = payload.take() {
+            let key = format!("{}{}", BLOCK_PAYLOAD_KEY_PREFIX, block.height);
+            Item::<Vec<u8>>::new(&key).save(&mut writer, &meter, &bytes)?;
+        }
+        writer.commit(&meter)?;
+        tracing::info!(
+            height = block.height,
+            "block committed from its staged execution (not executed again)"
+        );
+        self.after_block_commit(block, tree_update, stored_code, code_was_deleted);
+        Ok(response)
+    }
+
+    /// Bring everything held in memory to the state storage has just
+    /// committed for `block`.
+    fn after_block_commit(
+        &mut self,
+        block: BlockInfo,
+        tree_update: crate::state_tree::PendingUpdate,
+        stored_code: Vec<[u8; 32]>,
+        code_was_deleted: bool,
+    ) {
+        self.consensus_state_changed();
+        // Nothing deletes a code blob today. If a block ever does, the
+        // record of committed blobs is no longer a subset of state, so
+        // start it again from nothing rather than trust it.
+        if code_was_deleted {
+            self.logic.wasm.forget_committed_code();
+        }
+        self.logic.wasm.note_code_committed(stored_code);
+
+        // An update that no longer fits the tree cannot happen while the
+        // generation check holds; if it ever does, drop the tree so the
+        // next block rebuilds it from committed state.
+        let installed = self
+            .state_tree
+            .as_mut()
+            .map(|tree| tree.install(tree_update));
+        if !matches!(installed, Some(Ok(()))) {
+            tracing::error!(
+                height = block.height,
+                "state tree update did not apply; rebuilding from storage on next use"
+            );
+            self.state_tree = None;
+        }
+
+        // update block in cache
+        self.data.as_mut().unwrap().block = block;
     }
 
     /// Dry-run `finalize_block`: executes the block on a scratch writer and
@@ -681,14 +894,14 @@ impl<T: PersistentStorage + 'static> App<T> {
         &mut self,
         full_block: Block,
     ) -> PulsarResult<FinalizeBlockResponse<PulsarError>> {
-        self.finalize_block_impl(full_block, None, false)
+        self.finalize_block_impl(full_block, None, FinalizeMode::Simulate)
     }
 
     fn finalize_block_impl(
         &mut self,
         full_block: Block,
         payload: Option<Vec<u8>>,
-        commit: bool,
+        mode: FinalizeMode,
     ) -> PulsarResult<FinalizeBlockResponse<PulsarError>> {
         let _span = info_span!(
             "finalize_block",
@@ -726,7 +939,11 @@ impl<T: PersistentStorage + 'static> App<T> {
         // but only once the block has passed validity checks.
         let root_rebuild_ms = self.ensure_state_tree()?;
 
+        let transaction_count = full_block.txs.len();
         let mut writer = TrackingWriter::new(self.storage.writer());
+        if matches!(mode, FinalizeMode::Stage { .. }) {
+            writer.record_operations();
+        }
 
         // Run begin block logic (not included in block gas)
         let begin_meter = GasMeter::new(MAX_BEGIN_BLOCK_GAS);
@@ -763,6 +980,7 @@ impl<T: PersistentStorage + 'static> App<T> {
         // Use infinite gas meter to ensure we don't fail here
         let meter = GasMeter::infinite();
         LAST_BLOCK.save(&mut writer, &meter, &block)?;
+        let payload_position = writer.operations.as_ref().map_or(0, Vec::len);
         if let Some(bytes) = payload {
             let key = format!("{}{}", BLOCK_PAYLOAD_KEY_PREFIX, block.height);
             let payload_item: Item<Vec<u8>> = Item::new(&key);
@@ -792,55 +1010,22 @@ impl<T: PersistentStorage + 'static> App<T> {
             "state root computed"
         );
         STATE_ROOT.save(&mut writer, &meter, &root)?;
-        if commit {
-            let stored_code = crate::wasm::Wasm::code_checksums_among(
-                writer
-                    .dirty
-                    .iter()
-                    .filter(|(_, operation)| operation.is_some())
-                    .map(|(key, _)| key.as_slice()),
-            );
-            // Nothing deletes a code blob today. If a block ever does, the
-            // record of committed blobs is no longer a subset of state, so
-            // start it again from nothing rather than trust it.
-            let code_was_deleted = !crate::wasm::Wasm::code_checksums_among(
-                writer
-                    .dirty
-                    .iter()
-                    .filter(|(_, operation)| operation.is_none())
-                    .map(|(key, _)| key.as_slice()),
-            )
-            .is_empty();
-            writer.commit(&meter)?;
-            if code_was_deleted {
-                self.logic.wasm.forget_committed_code();
-            }
-            self.logic.wasm.note_code_committed(stored_code);
-
-            // Storage now holds the block: bring the tree to the same state.
-            // An update that no longer fits the tree cannot happen while
-            // `&mut self` is held from prepare to here; if it ever does, drop
-            // the tree so the next block rebuilds it from committed state.
-            let installed = self
-                .state_tree
-                .as_mut()
-                .map(|tree| tree.install(tree_update));
-            if !matches!(installed, Some(Ok(()))) {
-                tracing::error!(
-                    height = block.height,
-                    "state tree update did not apply; rebuilding from storage on next use"
-                );
-                self.state_tree = None;
-            }
-
-            // update block in cache
-            self.data.as_mut().unwrap().block = block;
-        }
-        // commit=false: `writer` drops here — the underlying transaction
-        // rolls back, so the simulated block's writes never persist. The
-        // response still carries the would-be post-block root.
-
-        Ok(FinalizeBlockResponse {
+        let stored_code = crate::wasm::Wasm::code_checksums_among(
+            writer
+                .dirty
+                .iter()
+                .filter(|(_, operation)| operation.is_some())
+                .map(|(key, _)| key.as_slice()),
+        );
+        let code_was_deleted = !crate::wasm::Wasm::code_checksums_among(
+            writer
+                .dirty
+                .iter()
+                .filter(|(_, operation)| operation.is_none())
+                .map(|(key, _)| key.as_slice()),
+        )
+        .is_empty();
+        let response = FinalizeBlockResponse {
             events,
             tx_results,
             validator_updates: vec![],
@@ -848,7 +1033,41 @@ impl<T: PersistentStorage + 'static> App<T> {
             // app_hash = the content root just committed (portable across
             // state-sync restores; FastHasher lineage is not).
             app_hash: root.to_vec(),
-        })
+        };
+        match mode {
+            FinalizeMode::Commit => {
+                writer.commit(&meter)?;
+                self.after_block_commit(block, tree_update, stored_code, code_was_deleted);
+            }
+            // `writer` drops at the end of this function — the underlying
+            // transaction rolls back, so the block's writes never persist.
+            // The response still carries the would-be post-block root.
+            FinalizeMode::Simulate => {}
+            // As Simulate, but the recorded writes are kept for finalization.
+            // The caller puts the response in once it has read the root.
+            FinalizeMode::Stage { identity } => {
+                self.staged_block = Some(StagedBlock {
+                    identity,
+                    state_generation: self.consensus_state_generation,
+                    block,
+                    transaction_count,
+                    operations: writer.operations.take().unwrap_or_default(),
+                    payload_position,
+                    tree_update,
+                    stored_code,
+                    code_was_deleted,
+                    response: FinalizeBlockResponse {
+                        events: vec![],
+                        tx_results: vec![],
+                        validator_updates: vec![],
+                        consensus_param_updates: None,
+                        app_hash: root.to_vec(),
+                    },
+                });
+            }
+        }
+
+        Ok(response)
     }
 
     /// Store a BLS12-381 threshold certificate for a previously committed block.
@@ -1445,6 +1664,7 @@ impl<T: PersistentStorage + 'static> App<T> {
         })?;
         self.state_tree = None; // imported writes bypassed the tracker
         self.logic.wasm.forget_committed_code();
+        self.consensus_state_changed();
         self.store_state_root()?;
         Ok(())
     }
@@ -1493,6 +1713,9 @@ fn state_root_over(store: &dyn ReadonlyStorage) -> PulsarResult<[u8; 32]> {
 struct TrackingWriter<W: Transaction> {
     inner: W,
     dirty: std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    /// When recording: every set/remove passed to `inner`, in order,
+    /// sidecar keys included — enough to rebuild the same transaction.
+    operations: Option<Vec<StorageOperation>>,
 }
 
 impl<W: Transaction> TrackingWriter<W> {
@@ -1500,7 +1723,13 @@ impl<W: Transaction> TrackingWriter<W> {
         Self {
             inner,
             dirty: std::collections::BTreeMap::new(),
+            operations: None,
         }
+    }
+
+    /// Start keeping the ordered write log (for a block being staged).
+    fn record_operations(&mut self) {
+        self.operations = Some(Vec::new());
     }
 }
 
@@ -1528,6 +1757,12 @@ impl<W: Transaction> ReadonlyStorage for TrackingWriter<W> {
 impl<W: Transaction> Storage for TrackingWriter<W> {
     fn set(&mut self, meter: &GasMeter, key: &[u8], value: &[u8]) -> layer_std::GasResult<()> {
         self.inner.set(meter, key, value)?;
+        if let Some(operations) = self.operations.as_mut() {
+            operations.push(StorageOperation::Set {
+                key: key.to_vec(),
+                value: value.to_vec(),
+            });
+        }
         if key.first() != Some(&b'_') {
             self.dirty.insert(key.to_vec(), Some(value.to_vec()));
         }
@@ -1536,6 +1771,9 @@ impl<W: Transaction> Storage for TrackingWriter<W> {
 
     fn remove(&mut self, meter: &GasMeter, key: &[u8]) -> layer_std::GasResult<()> {
         self.inner.remove(meter, key)?;
+        if let Some(operations) = self.operations.as_mut() {
+            operations.push(StorageOperation::Remove { key: key.to_vec() });
+        }
         if key.first() != Some(&b'_') {
             self.dirty.insert(key.to_vec(), None);
         }
@@ -1841,6 +2079,234 @@ mod tests {
         // create rocksdb store and run same tests
         let storage = layer_storage::RockStore::open(path);
         transaction_workflow(storage);
+    }
+
+    /// Everything storage holds, sidecars and the legacy app hash included.
+    fn storage_dump<T: PersistentStorage + 'static>(app: &App<T>) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let meter = GasMeter::infinite();
+        let reader = app.storage.reader();
+        let dump = reader
+            .range(&meter, None, None, cosmwasm_std::Order::Ascending)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .collect();
+        reader.abort();
+        dump
+    }
+
+    /// A chain with one committed empty block, and a second block carrying
+    /// a real signed bank transfer ready to run.
+    fn chain_with_pending_transfer<T: PersistentStorage + 'static>(
+        storage: T,
+        cache_path: &str,
+    ) -> (App<T>, Block) {
+        let sender = must_id("juno1pkptre7fdkl6gfrzlesjjvhxhlc3r4gmdyychx");
+        let recipient = must_id("juno1y5hl7x8hxl72dc9gu920eaz6l7vhl0luag99fr");
+        let sender_key = PubKey::Secp256k1(Binary::from(
+            hex!("034f04181eeba35391b858633a765c4a0c189697b40d216354d50890d350c70290").as_slice(),
+        ));
+        let genesis = GenesisState {
+            bank: vec![BankAccount {
+                address: sender.to_string(),
+                balance: coins(2_000_000_000, "ujclaw"),
+            }],
+            wasm: WasmParams {
+                gov_account: sender.to_string(),
+            },
+        };
+        let mut app = App::new(storage, StateMachine::new(&AppConfig::new(cache_path)));
+        app.init(mock_init(&genesis)).unwrap();
+        app.finalize_block(Block {
+            txs: vec![],
+            height: 1,
+            time: Timestamp::from_seconds(1690406618),
+            proposer_address: vec![1u8; 32],
+            last_votes: vec![],
+            certificate: None,
+        })
+        .unwrap();
+        let transfer = SignedTx {
+            msgs: vec![Msg::Bank(BankMsg::Send {
+                sender: sender.clone(),
+                recipient,
+                amount: coins(2_000_000, "ujclaw"),
+            })],
+            signer: sender,
+            signing_info: SigningInfo {
+                message_hash: Binary::from(
+                    hex!("6d368a4b8436e0b19a2d06069e0b70086ba7c40e91a9d04d31946c10346d79a9")
+                        .as_slice(),
+                ),
+                sequence: 0,
+                pubkey: Some(sender_key),
+                signature: Binary::from(hex!("e5367dc058d8942bddc453eb1b61119bf71186693d8fd0f1683ff7a1b4666e3b67d32f3ddf52360e365099f72b2417a9d6034883032ad1ac97b48f73e754351c").as_slice()),
+            },
+            fee: FeeInfo {
+                fee: Some(coin(2500, "ujclaw")),
+                gas_limit: 100000,
+            },
+            timeout_height: None,
+            raw_tx: Bytes::from("Some text here"),
+        };
+        let block = Block {
+            txs: vec![Tx::Signed(transfer)],
+            height: 2,
+            time: Timestamp::from_seconds(1690406620),
+            proposer_address: vec![1u8; 32],
+            last_votes: vec![],
+            certificate: None,
+        };
+        (app, block)
+    }
+
+    fn clone_block(block: &Block) -> Block {
+        Block {
+            txs: block.txs.clone(),
+            height: block.height,
+            time: block.time,
+            proposer_address: block.proposer_address.clone(),
+            last_votes: vec![],
+            certificate: None,
+        }
+    }
+
+    fn empty_block(height: u64, seconds: u64) -> Block {
+        Block {
+            txs: vec![],
+            height,
+            time: Timestamp::from_seconds(seconds),
+            proposer_address: vec![1u8; 32],
+            last_votes: vec![],
+            certificate: None,
+        }
+    }
+
+    /// Committing a block from its staged execution must leave storage
+    /// byte-for-byte as executing it at finalization does — every key,
+    /// sidecars and the legacy rolling app hash included — and return the
+    /// same response. Sidecar commits between staging and finalization (tx
+    /// responses, certificates) must not matter.
+    fn staged_commit_equals_direct_execution<T: PersistentStorage + 'static>(
+        direct_storage: T,
+        staged_storage: T,
+        name: &str,
+    ) {
+        let identity = [7u8; 32];
+        let payload = b"consensus payload bytes".to_vec();
+
+        let (mut direct, block) =
+            chain_with_pending_transfer(direct_storage, &format!("/tmp/slay3r/{name}-direct"));
+        let direct_response = direct
+            .finalize_block_with_payload(clone_block(&block), Some(payload.clone()))
+            .unwrap();
+        assert!(direct_response.tx_results[0].is_ok());
+
+        let (mut staged, _) =
+            chain_with_pending_transfer(staged_storage, &format!("/tmp/slay3r/{name}-staged"));
+        let before_staging = storage_dump(&staged);
+        let staged_root = staged.stage_finalize_block(clone_block(&block), identity).unwrap();
+        assert_eq!(staged_root.to_vec(), direct_response.app_hash);
+        // Staging commits nothing and moves nothing.
+        assert_eq!(storage_dump(&staged), before_staging);
+        assert_eq!(staged.info().unwrap().height, 1);
+
+        // A sidecar write lands in between, on both chains.
+        staged.set_tx_response("AB", b"earlier response").unwrap();
+        direct.set_tx_response("AB", b"earlier response").unwrap();
+
+        let staged_response = staged
+            .finalize_staged_block_with_payload(clone_block(&block), Some(payload.clone()), identity)
+            .unwrap();
+        assert!(staged.staged_block.is_none());
+        assert_eq!(
+            format!("{:?}", staged_response.events),
+            format!("{:?}", direct_response.events)
+        );
+        assert_eq!(
+            format!("{:?}", staged_response.tx_results),
+            format!("{:?}", direct_response.tx_results)
+        );
+        assert_eq!(staged_response.app_hash, direct_response.app_hash);
+        assert_eq!(storage_dump(&staged), storage_dump(&direct));
+        assert_eq!(staged.storage.app_hash(), direct.storage.app_hash());
+        assert_eq!(staged.state_root(), direct.state_root());
+        assert_eq!(staged.state_root(), Some(staged.compute_state_root().unwrap()));
+        assert_eq!(staged.get_block_payload(2), Some(payload));
+        assert_eq!(staged.info().unwrap().height, 2);
+
+        // The in-memory tree followed: the next block agrees too.
+        let next_direct = direct.finalize_block(empty_block(3, 1690406622)).unwrap();
+        let next_staged = staged.finalize_block(empty_block(3, 1690406622)).unwrap();
+        assert_eq!(next_staged.app_hash, next_direct.app_hash);
+        assert_eq!(storage_dump(&staged), storage_dump(&direct));
+        assert_eq!(staged.state_root(), Some(staged.compute_state_root().unwrap()));
+    }
+
+    #[test]
+    fn staged_commit_equals_direct_execution_memory() {
+        staged_commit_equals_direct_execution(
+            MemoryStore::default(),
+            MemoryStore::default(),
+            "staged-commit-memory",
+        );
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[test]
+    fn staged_commit_equals_direct_execution_rocksdb() {
+        let open = |path: &str| {
+            let _ = std::fs::remove_dir_all(path);
+            std::fs::create_dir_all(path).unwrap();
+            layer_storage::RockStore::open(path)
+        };
+        staged_commit_equals_direct_execution(
+            open("/tmp/slay3r-test-staged-direct"),
+            open("/tmp/slay3r-test-staged-staged"),
+            "staged-commit-rocksdb",
+        );
+    }
+
+    /// A staged block is never used for anything but the block it is, on
+    /// the state it ran against: another identity, or a different block
+    /// committed first, both fall back to normal execution with the result
+    /// a chain that never staged anything gets.
+    #[test]
+    fn staged_block_is_dropped_when_it_does_not_apply() {
+        let payload = b"consensus payload bytes".to_vec();
+
+        // Another identity: the block executes normally.
+        let (mut plain, block) =
+            chain_with_pending_transfer(MemoryStore::default(), "/tmp/slay3r/staged-drop-plain");
+        plain
+            .finalize_block_with_payload(clone_block(&block), Some(payload.clone()))
+            .unwrap();
+        let (mut other_identity, _) =
+            chain_with_pending_transfer(MemoryStore::default(), "/tmp/slay3r/staged-drop-other");
+        other_identity
+            .stage_finalize_block(empty_block(2, 1690406620), [1u8; 32])
+            .unwrap();
+        other_identity
+            .finalize_staged_block_with_payload(clone_block(&block), Some(payload.clone()), [2u8; 32])
+            .unwrap();
+        assert!(other_identity.staged_block.is_none());
+        assert_eq!(storage_dump(&other_identity), storage_dump(&plain));
+
+        // A sibling is finalized instead: the staged block is gone, and
+        // presenting its identity later executes normally (and is refused
+        // as a wrong height, exactly as without staging).
+        let (mut sibling_plain, _) =
+            chain_with_pending_transfer(MemoryStore::default(), "/tmp/slay3r/staged-drop-sib-a");
+        sibling_plain.finalize_block(empty_block(2, 1690406620)).unwrap();
+        let (mut sibling, _) =
+            chain_with_pending_transfer(MemoryStore::default(), "/tmp/slay3r/staged-drop-sib-b");
+        sibling.stage_finalize_block(clone_block(&block), [3u8; 32]).unwrap();
+        sibling.finalize_block(empty_block(2, 1690406620)).unwrap();
+        assert!(sibling.staged_block.is_none());
+        assert_eq!(storage_dump(&sibling), storage_dump(&sibling_plain));
+        assert!(sibling
+            .finalize_staged_block_with_payload(clone_block(&block), Some(payload), [3u8; 32])
+            .is_err());
+        assert_eq!(storage_dump(&sibling), storage_dump(&sibling_plain));
     }
 
     /// A1 regression: the state root is computed inside the block commit and

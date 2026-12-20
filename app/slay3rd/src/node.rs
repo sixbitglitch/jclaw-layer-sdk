@@ -1267,8 +1267,13 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> LayerNode<T, P>
         let (block, _tx_hashes) = self.block_from_payload(&pp, pp.height).await;
         let root: [u8; 32] = {
             let mut app = self.app.write().await;
-            match app.simulate_finalize_block(block) {
-                Ok(resp) => resp.app_hash.try_into().ok()?,
+            // Staged, not just simulated: the app keeps this execution's
+            // writes (uncommitted) under the parent's digest, so when the
+            // parent is finalized `execute_payload` commits them instead of
+            // executing the block a second time. Nothing reaches storage
+            // here — only a Finalization does that.
+            match app.stage_finalize_block(block, parent) {
+                Ok(root) => root,
                 Err(e) => {
                     tracing::warn!(
                         parent = %hex::encode(parent),
@@ -1326,7 +1331,10 @@ impl<T: PersistentStorage + Send + Sync + 'static, P: PublicKey> LayerNode<T, P>
             let exec_start = Instant::now();
             let mut app = self.app.write().await;  // EXCLUSIVE write lock — mutates state
             (
-                app.finalize_block_with_payload(block, Some(payload_bytes)),
+                // Commits the staged execution of this exact payload when
+                // there is one and committed state has not moved since it
+                // ran; executes the block normally otherwise.
+                app.finalize_staged_block_with_payload(block, Some(payload_bytes), digest),
                 exec_start.elapsed(),
             )
         };  // write lock released here
